@@ -287,9 +287,25 @@ final class AgentRunner {
             return false
         }
         let imageIndices = history.indices.filter { isImageBearing(history[$0]) }
-        guard imageIndices.count > keepScreenshots else { return history }
-        let kept = Set(imageIndices.suffix(keepScreenshots))
-        let dropped = Set(imageIndices.prefix(imageIndices.count - keepScreenshots))
+        var dropped = Set<Int>()
+        if imageIndices.count > keepScreenshots {
+            dropped.formUnion(imageIndices.prefix(imageIndices.count - keepScreenshots))
+        }
+        // The computer tool rejects requests with more than one user-supplied
+        // image ("Computer tool cannot use multiple image inputs"), e.g. the
+        // initial screenshot plus the follow-up screenshot after
+        // `skydive_open_app`. User images therefore keep only the newest one,
+        // independent of the screenshot-pair budget above.
+        let userImageIndices = history.indices.filter { index in
+            let item = history[index]
+            guard item["type"] as? String != "computer_call_output",
+                  let content = item["content"] as? [[String: Any]] else { return false }
+            return content.contains { $0["type"] as? String == "input_image" }
+        }
+        if userImageIndices.count > 1 {
+            dropped.formUnion(userImageIndices.dropLast())
+        }
+        guard !dropped.isEmpty else { return history }
 
         // Precompute which computer_calls lose their output, and how to summarize them.
         var droppedCallIDs = Set<String>()

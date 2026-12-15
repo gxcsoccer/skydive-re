@@ -422,6 +422,20 @@ enum CLI {
             print("  ok  invalid drawing command rejected")
         }
 
+        // wireInput must never send more than one user image (computer tool rejects it)
+        let multiImageHistory: [[String: Any]] = [
+            ["role": "user", "content": [["type": "input_text", "text": "task"], ["type": "input_image", "image_url": "data:image/jpeg;base64,AAA", "detail": "original"]]],
+            ["type": "function_call", "call_id": "f1", "name": "skydive_open_app", "arguments": "{}"],
+            ["type": "function_call_output", "call_id": "f1", "output": "{}"],
+            ["role": "user", "content": [["type": "input_text", "text": "after open"], ["type": "input_image", "image_url": "data:image/jpeg;base64,BBB", "detail": "original"]]]
+        ]
+        let wire = AgentRunner.wireInput(multiImageHistory)
+        let userImageCount = wire.filter { item in
+            guard let content = item["content"] as? [[String: Any]] else { return false }
+            return content.contains { $0["type"] as? String == "input_image" }
+        }.count
+        try check(userImageCount == 1, "wireInput keeps at most one user image")
+
         // App lookup used by skydive_open_app
         try check(RealDesktopDriver.findApplication(named: "Calculator") != nil, "app lookup finds Calculator")
         try check(AgentTools.tools.contains { ($0["name"] as? String) == "skydive_open_app" }, "open_app tool is registered")
