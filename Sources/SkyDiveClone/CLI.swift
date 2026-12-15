@@ -422,6 +422,13 @@ enum CLI {
             print("  ok  invalid drawing command rejected")
         }
 
+        // Synthetic-event marker (takeover monitor must never eat its own input)
+        if let probe = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: CGPoint(x: 1, y: 2), mouseButton: .left) {
+            let unmarked = ActionExecutor.isSynthetic(probe)
+            ActionExecutor.markSynthetic(probe)
+            try check(!unmarked && ActionExecutor.isSynthetic(probe), "synthetic event marker round-trip")
+        }
+
         // Drawing color parser
         try check(DrawingColor.parse("#3b82f6") != nil && DrawingColor.parse("red") != nil && DrawingColor.parse("nope") == nil, "drawing color parser")
 

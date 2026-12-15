@@ -10,6 +10,15 @@ final class ActionExecutor {
     private var heldMouseButtons: Set<CGMouseButton> = []
     private var injecting = false
     private var lastInjectionAt = Date.distantPast
+    private var lastInjectionUptime: TimeInterval = 0
+
+    /// Marker written into every synthetic event we post (`"SKYD"`).
+    /// The takeover monitor used to rely on a 180 ms quiet window measured
+    /// at callback-delivery time; when the monitor queue lagged behind the
+    /// HID tap, our own `CMD+SPACE`/`type`/`ENTER` batches were misread as
+    /// physical user input and the task killed itself. A marker stored in
+    /// the event itself is immune to delivery lag.
+    static let syntheticMarker: Int64 = 0x534B_5944
 
     var onCursorMove: ((CGPoint) -> Void)?
     var onCursorHide: (() -> Void)?
@@ -29,6 +38,28 @@ final class ActionExecutor {
         lock.lock()
         defer { lock.unlock() }
         return injecting || now.timeIntervalSince(lastInjectionAt) < 0.18
+    }
+
+    static func markSynthetic(_ event: CGEvent) {
+        event.setIntegerValueField(.eventSourceUserData, value: syntheticMarker)
+    }
+
+    static func isSynthetic(_ event: CGEvent?) -> Bool {
+        guard let event else { return false }
+        return event.getIntegerValueField(.eventSourceUserData) == syntheticMarker
+    }
+
+    /// Full check for the takeover monitor: true when this event is one of
+    /// ours (marked, or timestamped inside the injection window as a
+    /// fallback for event types whose marker may not survive conversion).
+    func isSyntheticEvent(cgEvent: CGEvent?, eventUptime: TimeInterval) -> Bool {
+        if Self.isSynthetic(cgEvent) { return true }
+        lock.lock()
+        defer { lock.unlock() }
+        if injecting { return true }
+        return eventUptime <= lastInjectionUptime + 0.5
+            && eventUptime >= lastInjectionUptime - 1.0
+            && lastInjectionUptime > 0
     }
 
     func execute(
@@ -337,14 +368,17 @@ final class ActionExecutor {
     }
 
     private func post(_ event: CGEvent) {
+        Self.markSynthetic(event)
         lock.lock()
         injecting = true
         lastInjectionAt = Date()
+        lastInjectionUptime = ProcessInfo.processInfo.systemUptime
         lock.unlock()
         event.post(tap: .cghidEventTap)
         lock.lock()
         injecting = false
         lastInjectionAt = Date()
+        lastInjectionUptime = ProcessInfo.processInfo.systemUptime
         lock.unlock()
     }
 
