@@ -151,7 +151,7 @@ final class VoiceInputService {
     }
 
     /// When suppressed, local VAD segments are not emitted (a streaming
-    /// transcriber is consuming `onRawSamples` instead). Raw samples keep flowing.
+    /// transcriber is consuming `onRawBuffer` instead). Raw buffers keep flowing.
     func setSegmentsSuppressed(_ value: Bool) {
         processingQueue.async {
             self.segmentsSuppressed = value
@@ -159,7 +159,15 @@ final class VoiceInputService {
         }
     }
 
+    /// Lock-guarded mirror of `paused` that the audio tap can check
+    /// synchronously (the real flag lives on the processing queue), so it
+    /// can skip copying buffers it would only throw away while paused.
+    private let pauseStateLock = NSLock()
+    private var pausedForTap = false
+    private var isPausedForTap: Bool { pauseStateLock.withLock { pausedForTap } }
+
     func setPaused(_ value: Bool) {
+        pauseStateLock.withLock { pausedForTap = value }
         processingQueue.async {
             self.paused = value
             if value { self.detector?.reset() }
@@ -194,10 +202,10 @@ final class VoiceInputService {
             let count = Int(buffer.frameLength)
             guard count > 0 else { return }
             let samples = Array(UnsafeBufferPointer(start: channel, count: count))
-            if let onRawBuffer, let copy = Self.copiedBuffer(buffer) {
-                onRawBuffer(copy)
-            }
-            self.handle(samples: samples)
+            // Raw streaming dispatch happens inside handle(), behind the
+            // paused guard — never directly from the tap.
+            let rawCopy = self.isPausedForTap ? nil : Self.copiedBuffer(buffer)
+            self.handle(samples: samples, rawBuffer: rawCopy)
         }
         engine.prepare()
         do {
@@ -209,6 +217,7 @@ final class VoiceInputService {
         }
         running = true
         paused = false
+        pauseStateLock.withLock { pausedForTap = false }
         onStateChange?(true)
     }
 
@@ -220,6 +229,7 @@ final class VoiceInputService {
         }
         engine.stop()
         running = false
+        pauseStateLock.withLock { pausedForTap = false }
         processingQueue.sync {
             self.detector?.reset()
             self.paused = false
@@ -241,9 +251,15 @@ final class VoiceInputService {
         return copy
     }
 
-    private func handle(samples: [Float]) {
+    private func handle(samples: [Float], rawBuffer: AVAudioPCMBuffer?) {
         processingQueue.async {
+            // While paused (task running / speech output), microphone audio
+            // must reach neither the VAD nor the realtime socket — otherwise
+            // TTS playback is streamed as if it were the user speaking.
             if self.paused { return }
+            if let rawBuffer {
+                self.onRawBuffer?(rawBuffer)
+            }
             let now = ProcessInfo.processInfo.systemUptime
             let level = VoiceActivityDetector.rms(samples)
             let wav = self.segmentsSuppressed ? nil : self.detector?.process(samples: samples, timestamp: now)

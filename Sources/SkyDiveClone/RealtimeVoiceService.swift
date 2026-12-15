@@ -245,7 +245,7 @@ final class RealtimeVoiceService {
             let task = session.webSocketTask(with: request)
             self.task = task
             task.resume()
-            self.receiveLoopLocked()
+            self.receiveLoopLocked(generation: generation)
 
             // Handshake watchdog: if session.updated has not arrived shortly,
             // fail so the caller falls back to segment transcription instead
@@ -281,6 +281,10 @@ final class RealtimeVoiceService {
             self.partialText = ""
             self.batcher.reset()
             self.queuedFrames.removeAll()
+            // Flush converter/resampler filter tails too, or the tail of the
+            // pre-pause audio leaks into the next utterance's first samples.
+            self.converter?.reset()
+            self.fallbackResampler.reset()
             guard self.ready, let task = self.task,
                   let text = String(data: RealtimeAudio.clearBufferEvent, encoding: .utf8) else { return }
             task.send(.string(text)) { _ in }
@@ -323,8 +327,14 @@ final class RealtimeVoiceService {
             outStatus.pointee = .haveData
             return buffer
         }
-        guard status != .error, let channel = output.int16ChannelData?[0], output.frameLength > 0 else {
+        // Only a real conversion error falls back. A priming call may
+        // legitimately yield zero frames (.inputRanDry); re-converting that
+        // audio through the fallback would emit it twice.
+        if status == .error {
             return fallbackConvertLocked(buffer)
+        }
+        guard output.frameLength > 0, let channel = output.int16ChannelData?[0] else {
+            return nil
         }
         return Data(bytes: channel, count: Int(output.frameLength) * 2)
     }
@@ -354,8 +364,12 @@ final class RealtimeVoiceService {
             let payload = RealtimeAudio.appendEvent(pcm: frame)
             guard let text = String(data: payload, encoding: .utf8) else { continue }
             inFlightSends += 1
+            let generation = connectionGeneration
             task.send(.string(text)) { error in
                 self.queue.async {
+                    // A completion from a previous connection must not touch
+                    // the new connection's counters or fail it.
+                    guard self.connectionGeneration == generation else { return }
                     self.inFlightSends = max(0, self.inFlightSends - 1)
                     if let error {
                         if !self.closingIntentionally {
@@ -378,11 +392,14 @@ final class RealtimeVoiceService {
         fallbackResampler.reset()
     }
 
-    private func receiveLoopLocked() {
+    private func receiveLoopLocked(generation: Int) {
         guard let task else { return }
         task.receive { [weak self] result in
             guard let self else { return }
             self.queue.async {
+                // Delayed delivery from a torn-down connection (e.g. its
+                // cancellation) must not fail or feed a newer connection.
+                guard self.connectionGeneration == generation else { return }
                 switch result {
                 case .failure(let error):
                     if !self.closingIntentionally {
@@ -397,7 +414,7 @@ final class RealtimeVoiceService {
                     }
                     self.handleLocked(RealtimeAudio.parseEvent(data))
                     if !self.failed, !self.closingIntentionally {
-                        self.receiveLoopLocked()
+                        self.receiveLoopLocked(generation: generation)
                     }
                 }
             }
@@ -413,9 +430,13 @@ final class RealtimeVoiceService {
                 transcribeModel: config.transcribeModel
             )
             if let text = String(data: payload, encoding: .utf8) {
+                let generation = connectionGeneration
                 task?.send(.string(text)) { error in
                     guard let error else { return }
-                    self.queue.async { self.failLocked("realtime session.update failed: \(error.localizedDescription)") }
+                    self.queue.async {
+                        guard self.connectionGeneration == generation else { return }
+                        self.failLocked("realtime session.update failed: \(error.localizedDescription)")
+                    }
                 }
             }
         case .sessionReady:
