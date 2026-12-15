@@ -3,6 +3,34 @@ import AppKit
 import Combine
 import CoreGraphics
 
+/// One utterance can arrive through both voice pipelines (the local VAD
+/// segment path stays live until the realtime socket is ready, so a slow
+/// handshake means the same sentence is transcribed twice). Identical
+/// normalized text inside a short window is the same utterance, never two
+/// commands.
+struct VoiceSubmissionDeduper {
+    private var last: (text: String, at: Date)?
+
+    mutating func shouldSubmit(_ text: String, now: Date = Date()) -> Bool {
+        let normalized = Self.normalize(text)
+        guard !normalized.isEmpty else { return false }
+        if let last, last.text == normalized, now.timeIntervalSince(last.at) < 8 {
+            return false
+        }
+        last = (normalized, now)
+        return true
+    }
+
+    static func normalize(_ text: String) -> String {
+        var result = text.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        result = result.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        while let last = result.last, "。.!！?？,，、;；:：".contains(last) {
+            result.removeLast()
+        }
+        return result.trimmingCharacters(in: .whitespaces)
+    }
+}
+
 @MainActor
 final class SkydiveController: ObservableObject {
     let config: Config
@@ -54,9 +82,11 @@ final class SkydiveController: ObservableObject {
     /// Bumped whenever listening stops or the session resets, so a voice
     /// result that was still in flight cannot submit afterwards.
     private var voiceEpoch = 0
-    /// Epoch captured when the current realtime utterance started (first
-    /// partial); a final transcript from an older epoch is dropped.
+    /// Epoch captured when the current realtime utterance started (server
+    /// speech_started, else first partial); a final transcript from an
+    /// older — or unknown — epoch is dropped.
     private var realtimeUtteranceEpoch: Int?
+    private var voiceDeduper = VoiceSubmissionDeduper()
     private var totalInputTokens = 0
     private var totalOutputTokens = 0
     private var currentInstruction = ""
@@ -113,6 +143,15 @@ final class SkydiveController: ObservableObject {
                 }
             }
         }
+        realtimeVoice.onSpeechStarted = { [weak self] in
+            Task { @MainActor in
+                guard let self else { return }
+                // The utterance's epoch is stamped when the server hears
+                // speech start — the one moment that unambiguously belongs
+                // to this utterance, whatever arrives later.
+                self.realtimeUtteranceEpoch = self.voiceEpoch
+            }
+        }
         realtimeVoice.onPartial = { [weak self] partial in
             Task { @MainActor in
                 guard let self, self.realtimeActive, self.voice.isRunning,
@@ -126,14 +165,18 @@ final class SkydiveController: ObservableObject {
                 guard let self else { return }
                 let utteranceEpoch = self.realtimeUtteranceEpoch
                 self.realtimeUtteranceEpoch = nil
-                // The utterance began before the microphone was toggled or
-                // the session reset: its transcript is stale.
-                if let utteranceEpoch, utteranceEpoch != self.voiceEpoch {
+                // The utterance must provably belong to the current epoch.
+                // A missing stamp means it started before the last reset or
+                // mic toggle (its start event went to the old epoch), so it
+                // is stale exactly like an old-stamped one.
+                guard let utteranceEpoch, utteranceEpoch == self.voiceEpoch else {
                     self.logger.log("voice_transcript_dropped", ["reason": "stale_epoch", "source": "realtime"])
                     if self.isHearingStatus { self.status = self.voice.isRunning ? .listening : .idle }
                     return
                 }
-                self.handleVoiceTranscript(text, source: "realtime")
+                if !self.handleVoiceTranscript(text, source: "realtime"), self.isHearingStatus {
+                    self.status = self.voice.isRunning ? .listening : .idle
+                }
             }
         }
         realtimeVoice.onTranscriptionFailed = { [weak self] message in
@@ -357,6 +400,7 @@ final class SkydiveController: ObservableObject {
     func toggleMicrophone() {
         if voice.isRunning {
             voiceEpoch += 1
+            realtimeUtteranceEpoch = nil
             realtimeVoice.disconnect()
             realtimeActive = false
             voice.setSegmentsSuppressed(false)
@@ -365,6 +409,7 @@ final class SkydiveController: ObservableObject {
             if status == .listening || isHearingStatus { status = .idle }
         } else {
             voiceEpoch += 1
+            realtimeUtteranceEpoch = nil
             Task { [weak self] in
                 guard let self else { return }
                 do {
@@ -407,6 +452,7 @@ final class SkydiveController: ObservableObject {
 
     func resetSession() {
         voiceEpoch += 1
+        realtimeUtteranceEpoch = nil
         if isBusy || activeToken != nil {
             stopTask()
         }
@@ -448,16 +494,25 @@ final class SkydiveController: ObservableObject {
         realtimeVoice.clearInputBuffer()
     }
 
-    private func handleVoiceTranscript(_ text: String, source: String) {
+    /// Returns true when the transcript turned into a task.
+    @discardableResult
+    private func handleVoiceTranscript(_ text: String, source: String) -> Bool {
         // A result already queued when the user stopped the microphone (or
         // reset the session) must not turn into a task after the fact.
         guard voice.isRunning else {
             logger.log("voice_transcript_dropped", ["reason": "microphone_off", "source": source])
-            return
+            return false
         }
-        guard !isBusy, !isSpeakingOutput else { return }
+        guard !isBusy, !isSpeakingOutput else { return false }
+        // The same utterance can be delivered by both the segment pipeline
+        // and the realtime stream; only the first delivery may submit.
+        guard voiceDeduper.shouldSubmit(text) else {
+            logger.log("voice_transcript_dropped", ["reason": "duplicate", "source": source])
+            return false
+        }
         logger.log("voice_transcript", ["text": text, "source": source])
         submit(text)
+        return true
     }
 
     private func handleVoiceSegment(_ wav: Data) {
@@ -478,8 +533,9 @@ final class SkydiveController: ObservableObject {
                     self.status = self.voice.isRunning ? .listening : .idle
                     return
                 }
-                self.logger.log("voice_transcript", ["text": trimmed])
-                self.submit(trimmed)
+                if !self.handleVoiceTranscript(trimmed, source: "segment"), !self.isBusy {
+                    self.status = self.voice.isRunning ? .listening : .idle
+                }
             } catch {
                 if self.voice.isRunning { self.status = .listening }
                 self.permissionWarning = "Transcription failed: \(error.localizedDescription)"

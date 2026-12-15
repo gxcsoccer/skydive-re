@@ -194,6 +194,7 @@ struct PCMFrameBatcher {
 /// caller can fall back to segment transcription.
 final class RealtimeVoiceService {
     var onReady: (() -> Void)?
+    var onSpeechStarted: (() -> Void)?
     var onPartial: ((String) -> Void)?
     var onFinal: ((String) -> Void)?
     var onTranscriptionFailed: ((String) -> Void)?
@@ -359,8 +360,10 @@ final class RealtimeVoiceService {
         }
         // Bound the backlog: if the network stalls, drop the oldest audio
         // rather than growing memory and transcribing stale speech later.
-        // 30 frames ≈ 3 s also covers the handshake window.
-        while queuedFrames.count > 30 {
+        // 150 frames ≈ 15 s covers the 8 s handshake watchdog with margin,
+        // so a slow connection no longer eats the beginning of the first
+        // utterance (≈720 KB of PCM worst case).
+        while queuedFrames.count > 150 {
             queuedFrames.removeFirst()
         }
         flushLocked()
@@ -461,6 +464,7 @@ final class RealtimeVoiceService {
             // A new utterance begins: never let a previous, never-completed
             // partial bleed into this one's live text.
             partialText = ""
+            notify { self.onSpeechStarted?() }
         case .transcriptionDelta(let delta):
             partialText += delta
             let snapshot = partialText
