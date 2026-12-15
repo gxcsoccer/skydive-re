@@ -143,6 +143,11 @@ final class AgentRunner {
                 return finish(finalText)
             }
 
+            // Follow-up user messages (the post-open screenshot) are appended
+            // only after every call output of this turn: interleaving a user
+            // message between a function_call and another call/output pair
+            // breaks the API's pairing rules.
+            var followUps: [[String: Any]] = []
             for item in toolItems {
                 if token.isCancelled { return finish("", stopped: true) }
                 let type = item["type"] as? String ?? ""
@@ -251,7 +256,7 @@ final class AgentRunner {
                             lastFrame = fresh
                             frame = fresh
                             callbacks.onFrame?(fresh)
-                            history.append([
+                            followUps.append([
                                 "role": "user",
                                 "content": [
                                     ["type": "input_text", "text": "Screenshot after opening \(openedAppName). Continue the task in this app."],
@@ -262,6 +267,7 @@ final class AgentRunner {
                     }
                 }
             }
+            history.append(contentsOf: followUps)
         }
 
         let text = finalText.isEmpty ? "Reached the maximum number of model steps without finishing." : finalText

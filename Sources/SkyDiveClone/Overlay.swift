@@ -146,12 +146,34 @@ enum DrawingCommandParser {
 
         var points: [CGPoint] = []
         if kind == .polyline {
-            while let token = tokens.first, let point = parsePoint(token) {
-                points.append(point)
+            while let token = tokens.first {
+                let sequence = Self.parsePointSequence(token)
+                guard !sequence.isEmpty else { break }
+                points.append(contentsOf: sequence)
                 tokens.removeFirst()
             }
             guard points.count >= 2 else {
                 throw SkydiveError.message("polyline needs at least two points")
+            }
+        } else if kind == .line || kind == .arrow || kind == .rect || kind == .platter {
+            // The documented form is one token "X1,Y1,X2,Y2"; the two-token
+            // form "X1,Y1 X2,Y2" is accepted as well.
+            guard let first = tokens.first else {
+                throw SkydiveError.message("\(command) needs coordinate token(s)")
+            }
+            let sequence = Self.parsePointSequence(first)
+            if sequence.count == 2 {
+                tokens.removeFirst()
+                points = sequence
+            } else if sequence.count == 1 {
+                tokens.removeFirst()
+                guard let second = tokens.first, let point = parsePoint(second) else {
+                    throw SkydiveError.message("expected X,Y but got `\(tokens.first ?? "")`")
+                }
+                tokens.removeFirst()
+                points = [sequence[0], point]
+            } else {
+                throw SkydiveError.message("expected X1,Y1,X2,Y2 but got `\(first)`")
             }
         } else {
             guard tokens.count >= coordinateCount else {
@@ -160,12 +182,7 @@ enum DrawingCommandParser {
             for _ in 0..<coordinateCount {
                 let token = tokens.removeFirst()
                 let values = token.split(separator: ",").compactMap { Double($0) }
-                if kind == .line || kind == .arrow || kind == .rect || kind == .platter {
-                    guard values.count == 2 else {
-                        throw SkydiveError.message("expected X,Y but got `\(token)`")
-                    }
-                    points.append(CGPoint(x: values[0], y: values[1]))
-                } else if kind == .circle {
+                if kind == .circle {
                     guard values.count == 3 else {
                         throw SkydiveError.message("expected CX,CY,R but got `\(token)`")
                     }
@@ -363,6 +380,15 @@ enum DrawingCommandParser {
         let values = token.split(separator: ",").compactMap { Double($0) }
         guard values.count == 2 else { return nil }
         return CGPoint(x: values[0], y: values[1])
+    }
+
+    /// Parses "X,Y" or a packed "X1,Y1,X2,Y2,..." token into points.
+    private static func parsePointSequence(_ token: String) -> [CGPoint] {
+        let values = token.split(separator: ",").compactMap { Double($0) }
+        guard values.count >= 2, values.count % 2 == 0 else { return [] }
+        return stride(from: 0, to: values.count, by: 2).map {
+            CGPoint(x: values[$0], y: values[$0 + 1])
+        }
     }
 
     private static func styleSize(_ style: String) -> CGFloat? {
