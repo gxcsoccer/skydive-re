@@ -9,21 +9,10 @@ final class OpenAIClient {
         // `.default` (not `.ephemeral`) keeps a persistent connection pool, so
         // consecutive Responses calls reuse the TLS connection through the proxy
         // instead of paying a fresh handshake on every model round-trip.
-        let configuration = URLSessionConfiguration.default
+        let configuration = URLSessionFactory.configuration(proxyURL: config.proxyURL)
         configuration.timeoutIntervalForRequest = 180
         configuration.timeoutIntervalForResource = 300
         configuration.waitsForConnectivity = false
-        if let proxy = config.proxyURL, let parsed = URL(string: proxy), let host = parsed.host {
-            let port = parsed.port ?? (parsed.scheme == "https" ? 443 : 80)
-            configuration.connectionProxyDictionary = [
-                "HTTPEnable": 1,
-                "HTTPProxy": host,
-                "HTTPPort": port,
-                "HTTPSEnable": 1,
-                "HTTPSProxy": host,
-                "HTTPSPort": port
-            ]
-        }
         self.session = URLSession(configuration: configuration)
     }
 

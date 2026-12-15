@@ -52,6 +52,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         eventMonitors.removeAll()
         hotKeyManager.unregister()
+        controller?.realtimeVoice.disconnect()
         controller?.voice.stop()
     }
 

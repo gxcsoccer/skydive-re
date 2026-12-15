@@ -1,4 +1,5 @@
 import Foundation
+import AVFoundation
 
 /// Events surfaced from the public Realtime WebSocket (GA API shape).
 enum RealtimeEvent: Equatable {
@@ -64,6 +65,19 @@ enum RealtimeAudio {
         return (try? JSONSerialization.data(withJSONObject: event)) ?? Data()
     }
 
+    /// Builds the `wss://…/v1/realtime?model=…` endpoint from the configured
+    /// HTTPS base URL. Uses `appendingPathComponent` so base URLs with a
+    /// trailing slash (or a path prefix) cannot produce `//realtime`.
+    static func endpointURL(baseURL: URL, model: String) -> URL? {
+        let endpoint = baseURL.appendingPathComponent("realtime")
+        var components = URLComponents(url: endpoint, resolvingAgainstBaseURL: false)
+        components?.scheme = baseURL.scheme == "http" ? "ws" : "wss"
+        components?.queryItems = [URLQueryItem(name: "model", value: model)]
+        return components?.url
+    }
+
+    static let clearBufferEvent = Data(#"{"type":"input_audio_buffer.clear"}"#.utf8)
+
     static func appendEvent(pcm: Data) -> Data {
         let event: [String: Any] = [
             "type": "input_audio_buffer.append",
@@ -99,6 +113,75 @@ enum RealtimeAudio {
     }
 }
 
+/// Stateful streaming resampler to 24 kHz PCM16. Unlike the one-shot
+/// `pcm16Data`, it carries the interpolation phase and the last sample across
+/// chunks, so splitting the microphone stream into ~21 ms buffers does not
+/// introduce a phase jump (click) at every chunk boundary when the source
+/// rate is not an integer multiple of 24 kHz (44.1 kHz, 16 kHz, …).
+struct StreamingResampler {
+    private var phase: Double = 0
+    private var lastSample: Float = 0
+    private var hasLastSample = false
+
+    mutating func reset() {
+        phase = 0
+        lastSample = 0
+        hasLastSample = false
+    }
+
+    mutating func process(samples: [Float], sampleRate: Double) -> Data {
+        guard !samples.isEmpty, sampleRate > 0 else { return Data() }
+        let step = sampleRate / RealtimeAudio.targetSampleRate
+        var data = Data()
+        var position = phase
+        while position < Double(samples.count) {
+            let index = Int(floor(position))
+            let fraction = Float(position - Double(index))
+            let current: Float
+            if index < 0 {
+                current = hasLastSample ? lastSample : samples[0]
+            } else {
+                current = samples[min(index, samples.count - 1)]
+            }
+            let next: Float = (index + 1) < samples.count ? samples[index + 1] : current
+            let value = current + (next - current) * fraction
+            let clamped = max(-1.0, min(1.0, value))
+            let scaled = clamped < 0 ? clamped * 32768.0 : clamped * 32767.0
+            var intValue = Int16(max(-32768.0, min(32767.0, scaled.rounded()))).littleEndian
+            withUnsafeBytes(of: &intValue) { data.append(contentsOf: $0) }
+            position += step
+        }
+        phase = position - Double(samples.count)
+        lastSample = samples[samples.count - 1]
+        hasLastSample = true
+        return data
+    }
+}
+
+/// Accumulates PCM16 bytes and emits fixed 100 ms frames (4800 bytes at
+/// 24 kHz), so the socket sees ~10 messages/second instead of one per
+/// ~21 ms microphone tap (~47/second).
+struct PCMFrameBatcher {
+    static let frameBytes = 4800
+    private var pending = Data()
+
+    var pendingBytes: Int { pending.count }
+
+    mutating func append(_ data: Data) -> [Data] {
+        pending.append(data)
+        var frames: [Data] = []
+        while pending.count >= Self.frameBytes {
+            frames.append(pending.prefix(Self.frameBytes))
+            pending.removeFirst(Self.frameBytes)
+        }
+        return frames
+    }
+
+    mutating func reset() {
+        pending.removeAll()
+    }
+}
+
 /// Streaming transcription over `wss://…/v1/realtime`, modeled on the native
 /// client's continuous audio pipe (48 kHz mic → 24 kHz PCM16 → server VAD →
 /// incremental transcription) but built only on the public Realtime API.
@@ -119,6 +202,20 @@ final class RealtimeVoiceService {
     private var failed = false
     private var closingIntentionally = false
     private var config: Config?
+    private var connectionGeneration = 0
+
+    // Outbound audio pipe: format conversion -> 100 ms batching -> bounded
+    // in-flight sends (backpressure). All touched only on `queue`.
+    private var batcher = PCMFrameBatcher()
+    private var queuedFrames: [Data] = []
+    private var inFlightSends = 0
+    private var converter: AVAudioConverter?
+    private var converterInputFormat: AVAudioFormat?
+    private var fallbackResampler = StreamingResampler()
+    private static let targetFormat = AVAudioFormat(
+        commonFormat: .pcmFormatInt16, sampleRate: RealtimeAudio.targetSampleRate,
+        channels: 1, interleaved: true
+    )!
 
     var isReady: Bool { queue.sync { ready } }
 
@@ -130,31 +227,41 @@ final class RealtimeVoiceService {
             self.closingIntentionally = false
             self.ready = false
             self.partialText = ""
+            self.resetAudioPipeLocked()
+            self.connectionGeneration += 1
+            let generation = self.connectionGeneration
 
-            var components = URLComponents()
-            components.scheme = config.baseURL.scheme == "http" ? "ws" : "wss"
-            components.host = config.baseURL.host
-            components.port = config.baseURL.port
-            components.path = config.baseURL.path + "/realtime"
-            components.queryItems = [URLQueryItem(name: "model", value: config.realtimeModel)]
-            guard let url = components.url else {
+            guard let url = RealtimeAudio.endpointURL(baseURL: config.baseURL, model: config.realtimeModel) else {
                 self.failLocked("could not build realtime URL from \(config.baseURL)")
                 return
             }
             var request = URLRequest(url: url)
             request.setValue("Bearer \(config.apiKey)", forHTTPHeaderField: "Authorization")
 
-            let session = URLSession(configuration: .default)
+            // Same explicit-proxy handling as OpenAIClient; without it the
+            // socket bypasses SKYDIVE_PROXY/HTTPS_PROXY and never connects.
+            let session = URLSession(configuration: URLSessionFactory.configuration(proxyURL: config.proxyURL))
             self.session = session
             let task = session.webSocketTask(with: request)
             self.task = task
             task.resume()
             self.receiveLoopLocked()
+
+            // Handshake watchdog: if session.updated has not arrived shortly,
+            // fail so the caller falls back to segment transcription instead
+            // of sitting in a half-open state with no voice path at all.
+            self.queue.asyncAfter(deadline: .now() + 8) { [weak self] in
+                guard let self,
+                      self.connectionGeneration == generation,
+                      !self.ready, !self.failed, self.task != nil else { return }
+                self.failLocked("realtime handshake timed out")
+            }
         }
     }
 
     func disconnect() {
         queue.async {
+            self.connectionGeneration += 1
             self.closingIntentionally = true
             self.ready = false
             self.task?.cancel(with: .normalClosure, reason: nil)
@@ -162,23 +269,114 @@ final class RealtimeVoiceService {
             self.session?.invalidateAndCancel()
             self.session = nil
             self.partialText = ""
+            self.resetAudioPipeLocked()
         }
     }
 
-    /// Feed one microphone buffer. Safe to call from any queue; encoding and
-    /// ordering happen on the service queue.
-    func sendAudio(samples: [Float], sampleRate: Double) {
+    /// Drop any audio the server may still hold (plus our unsent backlog and
+    /// the displayed partial). Called when the microphone feed is paused for
+    /// a task run or speech output, so a half-spoken fragment cannot be glued
+    /// onto the next utterance when listening resumes.
+    func clearInputBuffer() {
         queue.async {
-            guard self.ready, let task = self.task else { return }
-            let pcm = RealtimeAudio.pcm16Data(samples: samples, from: sampleRate)
-            guard !pcm.isEmpty else { return }
-            let payload = RealtimeAudio.appendEvent(pcm: pcm)
-            guard let text = String(data: payload, encoding: .utf8) else { return }
-            task.send(.string(text)) { [weak self] error in
-                guard let self, let error else { return }
-                self.queue.async { self.failLocked("realtime send failed: \(error.localizedDescription)") }
+            self.partialText = ""
+            self.batcher.reset()
+            self.queuedFrames.removeAll()
+            guard self.ready, let task = self.task,
+                  let text = String(data: RealtimeAudio.clearBufferEvent, encoding: .utf8) else { return }
+            task.send(.string(text)) { _ in }
+        }
+    }
+
+    /// Feed one microphone buffer. Safe to call from any queue; conversion,
+    /// batching and ordering happen on the service queue.
+    func sendBuffer(_ buffer: AVAudioPCMBuffer) {
+        queue.async {
+            guard self.ready else { return }
+            if let pcm = self.convertLocked(buffer) {
+                self.enqueueLocked(pcm)
             }
         }
+    }
+
+    /// Converts a microphone buffer to 24 kHz PCM16 via AVAudioConverter
+    /// (system anti-aliased, phase-continuous across buffers). Falls back to
+    /// the streaming linear resampler if conversion is unavailable.
+    private func convertLocked(_ buffer: AVAudioPCMBuffer) -> Data? {
+        if converter == nil || converterInputFormat != buffer.format {
+            converter = AVAudioConverter(from: buffer.format, to: Self.targetFormat)
+            converterInputFormat = buffer.format
+        }
+        guard let converter else { return fallbackConvertLocked(buffer) }
+        let ratio = Self.targetFormat.sampleRate / buffer.format.sampleRate
+        let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 2048
+        guard let output = AVAudioPCMBuffer(pcmFormat: Self.targetFormat, frameCapacity: capacity) else {
+            return fallbackConvertLocked(buffer)
+        }
+        var consumed = false
+        var conversionError: NSError?
+        let status = converter.convert(to: output, error: &conversionError) { _, outStatus in
+            if consumed {
+                outStatus.pointee = .noDataNow
+                return nil
+            }
+            consumed = true
+            outStatus.pointee = .haveData
+            return buffer
+        }
+        guard status != .error, let channel = output.int16ChannelData?[0], output.frameLength > 0 else {
+            return fallbackConvertLocked(buffer)
+        }
+        return Data(bytes: channel, count: Int(output.frameLength) * 2)
+    }
+
+    private func fallbackConvertLocked(_ buffer: AVAudioPCMBuffer) -> Data? {
+        guard let channel = buffer.floatChannelData?[0], buffer.frameLength > 0 else { return nil }
+        let samples = Array(UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength)))
+        return fallbackResampler.process(samples: samples, sampleRate: buffer.format.sampleRate)
+    }
+
+    private func enqueueLocked(_ pcm: Data) {
+        for frame in batcher.append(pcm) {
+            queuedFrames.append(frame)
+        }
+        // Bound the backlog: if the network stalls, drop the oldest audio
+        // rather than growing memory and transcribing stale speech later.
+        while queuedFrames.count > 10 {
+            queuedFrames.removeFirst()
+        }
+        flushLocked()
+    }
+
+    private func flushLocked() {
+        guard let task else { return }
+        while inFlightSends < 3, !queuedFrames.isEmpty {
+            let frame = queuedFrames.removeFirst()
+            let payload = RealtimeAudio.appendEvent(pcm: frame)
+            guard let text = String(data: payload, encoding: .utf8) else { continue }
+            inFlightSends += 1
+            task.send(.string(text)) { error in
+                self.queue.async {
+                    self.inFlightSends = max(0, self.inFlightSends - 1)
+                    if let error {
+                        if !self.closingIntentionally {
+                            self.failLocked("realtime send failed: \(error.localizedDescription)")
+                        }
+                    } else {
+                        self.flushLocked()
+                    }
+                }
+            }
+        }
+    }
+
+    private func resetAudioPipeLocked() {
+        batcher.reset()
+        queuedFrames.removeAll()
+        inFlightSends = 0
+        converter = nil
+        converterInputFormat = nil
+        fallbackResampler.reset()
     }
 
     private func receiveLoopLocked() {
@@ -216,14 +414,18 @@ final class RealtimeVoiceService {
                 transcribeModel: config.transcribeModel
             )
             if let text = String(data: payload, encoding: .utf8) {
-                task?.send(.string(text)) { [weak self] error in
-                    guard let self, let error else { return }
+                task?.send(.string(text)) { error in
+                    guard let error else { return }
                     self.queue.async { self.failLocked("realtime session.update failed: \(error.localizedDescription)") }
                 }
             }
         case .sessionReady:
             ready = true
             notify { self.onReady?() }
+        case .speechStarted:
+            // A new utterance begins: never let a previous, never-completed
+            // partial bleed into this one's live text.
+            partialText = ""
         case .transcriptionDelta(let delta):
             partialText += delta
             let snapshot = partialText
@@ -236,7 +438,7 @@ final class RealtimeVoiceService {
             }
         case .error(let message):
             failLocked(message)
-        case .speechStarted, .speechStopped, .other:
+        case .speechStopped, .other:
             break
         }
     }
@@ -250,6 +452,8 @@ final class RealtimeVoiceService {
         task = nil
         session?.invalidateAndCancel()
         session = nil
+        partialText = ""
+        resetAudioPipeLocked()
         notify { self.onFailure?(message) }
     }
 

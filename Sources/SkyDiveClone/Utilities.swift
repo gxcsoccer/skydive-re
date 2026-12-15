@@ -99,6 +99,28 @@ final class CancellationToken {
     }
 }
 
+/// Builds `URLSessionConfiguration`s with the app's explicit proxy applied
+/// consistently. `OpenAIClient` (HTTPS) and `RealtimeVoiceService` (WSS)
+/// must both honor `SKYDIVE_PROXY` / `HTTPS_PROXY`; previously the realtime
+/// socket silently bypassed the proxy and failed in proxied environments.
+enum URLSessionFactory {
+    static func configuration(proxyURL: String?) -> URLSessionConfiguration {
+        let configuration = URLSessionConfiguration.default
+        if let proxyURL, let parsed = URL(string: proxyURL), let host = parsed.host {
+            let port = parsed.port ?? (parsed.scheme == "https" ? 443 : 80)
+            configuration.connectionProxyDictionary = [
+                "HTTPEnable": 1,
+                "HTTPProxy": host,
+                "HTTPPort": port,
+                "HTTPSEnable": 1,
+                "HTTPSProxy": host,
+                "HTTPSPort": port
+            ]
+        }
+        return configuration
+    }
+}
+
 func sleepMilliseconds(_ milliseconds: Int) async {
     try? await Task.sleep(nanoseconds: UInt64(max(0, milliseconds)) * 1_000_000)
 }

@@ -82,13 +82,17 @@ final class SkydiveController: ObservableObject {
         voice.onSegment = { [weak self] wav in
             Task { @MainActor in self?.handleVoiceSegment(wav) }
         }
-        voice.onRawSamples = { [weak self] samples, sampleRate in
-            self?.realtimeVoice.sendAudio(samples: samples, sampleRate: sampleRate)
+        voice.onRawBuffer = { [weak self] buffer in
+            self?.realtimeVoice.sendBuffer(buffer)
         }
         realtimeVoice.onReady = { [weak self] in
             Task { @MainActor in
                 guard let self, self.voice.isRunning else { return }
                 self.realtimeActive = true
+                // Only now suppress local VAD segments: until the socket is
+                // actually ready, the segment pipeline stays live so speech
+                // during the handshake is not swallowed by either path.
+                self.voice.setSegmentsSuppressed(true)
                 self.logger.log("voice_realtime_ready", ["model": self.config.realtimeModel])
                 if !self.isBusy && !self.isSpeakingOutput {
                     self.status = .listening
@@ -176,6 +180,8 @@ final class SkydiveController: ObservableObject {
                 runContext.append((role: "user", text: lastUserMessage))
             }
             activeToken?.cancel()
+            activeTask?.cancel()
+            activeTask = nil
             executor.releaseAll()
             generation += 1
         }
@@ -196,7 +202,7 @@ final class SkydiveController: ObservableObject {
         usageSummary = ""
         isBusy = true
         driver.speed = actionSpeed
-        voice.setPaused(true)
+        setVoicePaused(true)
         overlay?.setStatus(status.text)
         status = .capturing
         onBusyChanged?(true)
@@ -268,6 +274,8 @@ final class SkydiveController: ObservableObject {
             return
         }
         activeToken?.cancel()
+        activeTask?.cancel()
+        activeTask = nil
         executor.releaseAll()
         generation += 1
         activeToken = nil
@@ -276,7 +284,7 @@ final class SkydiveController: ObservableObject {
             speech.stop()
             isSpeakingOutput = false
         }
-        voice.setPaused(false)
+        setVoicePaused(false)
         overlay?.hideCursor()
         overlay?.setStatus(nil)
         status = .stopped
@@ -290,11 +298,13 @@ final class SkydiveController: ObservableObject {
     func userTookControl() {
         guard isBusy else { return }
         activeToken?.cancel()
+        activeTask?.cancel()
+        activeTask = nil
         executor.releaseAll()
         generation += 1
         activeToken = nil
         isBusy = false
-        voice.setPaused(false)
+        setVoicePaused(false)
         overlay?.hideCursor()
         overlay?.setStatus(nil)
         status = .idle
@@ -322,9 +332,8 @@ final class SkydiveController: ObservableObject {
                         self.status = .listening
                     }
                     if self.config.voiceMode == "realtime" {
-                        // Suppress local VAD segments while the streaming
-                        // transcriber connects; onFailure re-enables them.
-                        self.voice.setSegmentsSuppressed(true)
+                        // Local VAD keeps working until onReady; suppression
+                        // is enabled there, and onFailure needs no undo.
                         self.realtimeVoice.connect(config: self.config)
                     }
                 } catch {
@@ -373,7 +382,7 @@ final class SkydiveController: ObservableObject {
         overlay?.clearAnnotations()
         overlay?.hideCursor()
         overlay?.setStatus(nil)
-        voice.setPaused(false)
+        setVoicePaused(false)
         status = voice.isRunning ? .listening : .idle
         logger.log("session_reset")
         onTaskFinished?(nil, nil)
@@ -387,6 +396,14 @@ final class SkydiveController: ObservableObject {
     }
 
     // MARK: - Voice
+
+    /// Pausing the mic feed (task run / speech output) must also flush the
+    /// realtime server's input buffer; otherwise a half-spoken fragment can
+    /// be glued onto the next utterance when listening resumes.
+    private func setVoicePaused(_ paused: Bool) {
+        voice.setPaused(paused)
+        realtimeVoice.clearInputBuffer()
+    }
 
     private func handleVoiceTranscript(_ text: String, source: String) {
         guard !isBusy, !isSpeakingOutput else { return }
@@ -421,6 +438,7 @@ final class SkydiveController: ObservableObject {
     private func finish(result: AgentRunResult, generation runGeneration: Int, instruction: String) {
         guard runGeneration == self.generation else { return }
         activeToken = nil
+        activeTask = nil
         isBusy = false
         overlay?.hideCursor()
         overlay?.setStatus(nil)
@@ -448,7 +466,7 @@ final class SkydiveController: ObservableObject {
         if !result.stopped, config.speakResponses, voice.isRunning, !finalText.isEmpty {
             startSpeaking(finalText)
         } else {
-            voice.setPaused(false)
+            setVoicePaused(false)
             if voice.isRunning && !result.stopped {
                 status = .listening
             }
@@ -461,7 +479,7 @@ final class SkydiveController: ObservableObject {
         isBusy = false
         overlay?.hideCursor()
         overlay?.setStatus(nil)
-        voice.setPaused(false)
+        setVoicePaused(false)
         let message = error.localizedDescription
         logger.log("error", ["message": message])
         if message == "cancelled" {
@@ -478,7 +496,7 @@ final class SkydiveController: ObservableObject {
 
     private func startSpeaking(_ text: String) {
         isSpeakingOutput = true
-        voice.setPaused(true)
+        setVoicePaused(true)
         status = .speaking
         speech.speak(text)
     }
@@ -486,7 +504,7 @@ final class SkydiveController: ObservableObject {
     private func finishSpeaking() {
         guard isSpeakingOutput else { return }
         isSpeakingOutput = false
-        voice.setPaused(false)
+        setVoicePaused(false)
         overlay?.setStatus(nil)
         status = voice.isRunning ? .listening : .finished
     }
@@ -494,7 +512,7 @@ final class SkydiveController: ObservableObject {
     private func stopSpeakingAndListen() {
         speech.stop()
         isSpeakingOutput = false
-        voice.setPaused(false)
+        setVoicePaused(false)
         overlay?.setStatus(nil)
         status = voice.isRunning ? .listening : .finished
     }

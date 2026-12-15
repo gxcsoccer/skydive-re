@@ -128,9 +128,10 @@ final class VoiceInputService {
     private var hasTap = false
 
     var onSegment: ((Data) -> Void)?
-    /// Raw mono Float samples straight from the tap (for streaming consumers
-    /// such as the Realtime transcription socket). Fires on the processing queue.
-    var onRawSamples: (([Float], Double) -> Void)?
+    /// A copy of each raw microphone buffer (for streaming consumers such as
+    /// the Realtime transcription socket, which format-converts it). Fires on
+    /// the tap thread; the copy stays valid after the callback returns.
+    var onRawBuffer: ((AVAudioPCMBuffer) -> Void)?
     var onLevel: ((Float) -> Void)?
     var onStateChange: ((Bool) -> Void)?
     var onError: ((String) -> Void)?
@@ -193,6 +194,9 @@ final class VoiceInputService {
             let count = Int(buffer.frameLength)
             guard count > 0 else { return }
             let samples = Array(UnsafeBufferPointer(start: channel, count: count))
+            if let onRawBuffer, let copy = Self.copiedBuffer(buffer) {
+                onRawBuffer(copy)
+            }
             self.handle(samples: samples)
         }
         engine.prepare()
@@ -223,10 +227,23 @@ final class VoiceInputService {
         onStateChange?(false)
     }
 
+    /// Deep-copies a tap buffer (tap buffers are only valid during the
+    /// callback, but streaming consumers process them asynchronously).
+    private static func copiedBuffer(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        guard let copy = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: buffer.frameCapacity),
+              let source = buffer.floatChannelData, let target = copy.floatChannelData else { return nil }
+        copy.frameLength = buffer.frameLength
+        let count = Int(buffer.frameLength)
+        let channels = Int(buffer.format.channelCount)
+        for channel in 0..<channels {
+            target[channel].update(from: source[channel], count: count)
+        }
+        return copy
+    }
+
     private func handle(samples: [Float]) {
         processingQueue.async {
             if self.paused { return }
-            self.onRawSamples?(samples, self.sampleRate)
             let now = ProcessInfo.processInfo.systemUptime
             let level = VoiceActivityDetector.rms(samples)
             let wav = self.segmentsSuppressed ? nil : self.detector?.process(samples: samples, timestamp: now)
