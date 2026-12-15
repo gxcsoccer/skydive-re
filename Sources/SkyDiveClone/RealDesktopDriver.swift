@@ -288,7 +288,7 @@ final class RealDesktopDriver: DesktopDriver {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return (false, "empty app name") }
         guard let appURL = Self.findApplication(named: trimmed) else {
-            return (false, "no app matching '\(trimmed)' found in /Applications, /System/Applications or ~/Applications")
+            return (false, "no app matching '\(trimmed)' found in /Applications, /System/Applications, their Utilities subfolders, or ~/Applications")
         }
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = true
@@ -304,7 +304,9 @@ final class RealDesktopDriver: DesktopDriver {
         let fm = FileManager.default
         let searchDirs = [
             "/Applications",
+            "/Applications/Utilities",
             "/System/Applications",
+            "/System/Applications/Utilities",
             fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications").path
         ]
         let target = name.lowercased()

@@ -475,6 +475,8 @@ enum CLI {
 
         // App lookup used by skydive_open_app
         try check(RealDesktopDriver.findApplication(named: "Calculator") != nil, "app lookup finds Calculator")
+        try check(RealDesktopDriver.findApplication(named: "Activity Monitor") != nil, "app lookup finds Activity Monitor in Utilities")
+        try check(RealDesktopDriver.findApplication(named: "System Information") != nil, "app lookup finds System Information in Utilities")
         try check(AgentTools.tools.contains { ($0["name"] as? String) == "skydive_open_app" }, "open_app tool is registered")
 
         // Synthetic-event marker (takeover monitor must never eat its own input)
