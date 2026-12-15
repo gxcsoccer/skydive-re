@@ -47,6 +47,10 @@ final class ScreenCaptureService: NSObject, SCStreamDelegate {
     private var stream: SCStream?
     private var streamOutput: CaptureStreamOutput?
     private var streamSize: (width: Int, height: Int)?
+    /// Display the running stream's filter is bound to. A stream must never
+    /// be reused for a different display (e.g. after the main display
+    /// changes), even when both displays have the same pixel size.
+    private var streamDisplayID: CGDirectDisplayID?
     /// Set when the stream reports a terminal error. A failed stream must
     /// never serve its last cached frame as if it were current.
     private var streamFailed = false
@@ -311,6 +315,7 @@ final class ScreenCaptureService: NSObject, SCStreamDelegate {
     private func ensureStream(context: CachedContext, width: Int, height: Int) async throws {
         let needsRestart = streamLock.withLock {
             streamFailed || stream == nil || streamSize?.width != width || streamSize?.height != height
+                || streamDisplayID != context.displayID
         }
         if !needsRestart { return }
         stopStream()
@@ -353,6 +358,7 @@ final class ScreenCaptureService: NSObject, SCStreamDelegate {
             stream = newStream
             streamOutput = output
             streamSize = (width, height)
+            streamDisplayID = context.displayID
         }
         debugLog("capture: SCStream started \(width)x\(height)")
     }
@@ -363,6 +369,7 @@ final class ScreenCaptureService: NSObject, SCStreamDelegate {
         stream = nil
         streamOutput = nil
         streamSize = nil
+        streamDisplayID = nil
         latestStreamImage = nil
         latestStreamImageAt = .distantPast
         streamFailed = false
@@ -395,6 +402,7 @@ final class ScreenCaptureService: NSObject, SCStreamDelegate {
             self.stream = nil
             streamOutput = nil
             streamSize = nil
+            streamDisplayID = nil
             // Drop the cached frame and mark the failure: it must never be
             // served later as if it were the current desktop.
             latestStreamImage = nil

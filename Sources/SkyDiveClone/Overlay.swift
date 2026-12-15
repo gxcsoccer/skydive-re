@@ -449,7 +449,14 @@ final class OverlayController {
     func showCursor(at screenPoint: CGPoint) {
         createWindowIfNeeded()
         hideCursorWorkItem?.cancel()
-        overlayView?.cursorPoint = screenPoint
+        // The executor reports global desktop points, but the view draws in
+        // window-local coordinates. On a secondary display (origin ≠ 0)
+        // the raw point lands outside the view and the cursor vanishes;
+        // annotations are unaffected because they use image coordinates.
+        overlayView?.cursorPoint = CGPoint(
+            x: screenPoint.x - mapping.displayFrame.minX,
+            y: screenPoint.y - mapping.displayFrame.minY
+        )
         overlayView?.needsDisplay = true
         let item = DispatchWorkItem { [weak self] in
             self?.overlayView?.cursorPoint = nil

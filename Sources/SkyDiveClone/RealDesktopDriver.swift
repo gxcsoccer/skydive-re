@@ -295,23 +295,17 @@ final class RealDesktopDriver: DesktopDriver {
             if let v = value as? Double { return v }
             if let v = value as? Int { return Double(v) }
             if let v = value as? NSNumber { return v.doubleValue }
+            // The executor accepts string coordinates, so the translator
+            // must understand them too — anything it cannot parse would
+            // otherwise slip past verification and still execute.
+            if let v = value as? String { return Double(v) }
             return nil
         }
         for action in actions {
             let type = (action["type"] as? String ?? "").lowercased()
-            if let x = number(action["x"]), let y = number(action["y"]) {
-                switch layout.hitTest(x: CGFloat(x), y: CGFloat(y)) {
-                case .thumbnail(let index):
-                    return (output, layout.displays.indices.contains(index) ? layout.displays[index].displayID : nil)
-                case .active(let point):
-                    var copy = action
-                    copy["x"] = Double(point.x)
-                    copy["y"] = Double(point.y)
-                    output.append(copy)
-                case .outside:
-                    continue
-                }
-            } else if type == "drag", let rawPath = action["path"] as? [Any], !rawPath.isEmpty {
+            // Drag is checked before the generic x/y branch: a drag may
+            // also carry x/y keys, and its path is what actually executes.
+            if type == "drag", let rawPath = action["path"] as? [Any], !rawPath.isEmpty {
                 // Normalize both point formats ([x, y] and {"x":..,"y":..});
                 // the object format previously fell through untranslated.
                 var points: [(x: Double, y: Double, rewrite: (CGPoint) -> Any)] = []
@@ -331,8 +325,10 @@ final class RealDesktopDriver: DesktopDriver {
                         break
                     }
                 }
+                // A drag that cannot be fully verified must not execute at
+                // all: passing it through raw would let composite
+                // coordinates reach the real desktop.
                 if malformed || points.isEmpty {
-                    output.append(action)
                     continue
                 }
                 switch layout.hitTest(x: CGFloat(points[0].x), y: CGFloat(points[0].y)) {
@@ -361,10 +357,21 @@ final class RealDesktopDriver: DesktopDriver {
                         output.append(copy)
                     }
                 }
+            } else if let x = number(action["x"]), let y = number(action["y"]) {
+                switch layout.hitTest(x: CGFloat(x), y: CGFloat(y)) {
+                case .thumbnail(let index):
+                    return (output, layout.displays.indices.contains(index) ? layout.displays[index].displayID : nil)
+                case .active(let point):
+                    var copy = action
+                    copy["x"] = Double(point.x)
+                    copy["y"] = Double(point.y)
+                    output.append(copy)
+                case .outside:
+                    continue
+                }
             } else {
                 output.append(action)
             }
-            _ = type
         }
         return (output, nil)
     }
