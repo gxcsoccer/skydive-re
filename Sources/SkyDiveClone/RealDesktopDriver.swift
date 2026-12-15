@@ -307,6 +307,7 @@ final class RealDesktopDriver: DesktopDriver {
             "/Applications/Utilities",
             "/System/Applications",
             "/System/Applications/Utilities",
+            "/System/Library/CoreServices",
             fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications").path
         ]
         let target = name.lowercased()
