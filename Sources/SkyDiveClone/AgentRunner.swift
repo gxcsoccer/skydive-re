@@ -34,6 +34,9 @@ struct AgentRunResult {
     let inputTokens: Int
     let outputTokens: Int
     let stopped: Bool
+    /// True when the run ended because the step budget ran out (and the
+    /// user, if asked, chose to stop there) — not a successful finish.
+    let stepLimitReached: Bool
     let lastFrame: CapturedFrame?
 }
 
@@ -59,6 +62,7 @@ final class AgentRunner {
         var requestCount = 0
         var actionCount = 0
         var overlayCount = 0
+        var hitStepLimit = false
         var totalInput = 0
         var totalOutput = 0
         var finalText = ""
@@ -73,6 +77,7 @@ final class AgentRunner {
                 inputTokens: totalInput,
                 outputTokens: totalOutput,
                 stopped: stopped,
+                stepLimitReached: hitStepLimit,
                 lastFrame: lastFrame
             )
         }
@@ -154,11 +159,29 @@ final class AgentRunner {
             // message between a function_call and another call/output pair
             // breaks the API's pairing rules.
             var followUps: [[String: Any]] = []
+            var openedAppThisTurn: String?
             for item in toolItems {
                 if token.isCancelled { return finish("", stopped: true) }
                 let type = item["type"] as? String ?? ""
                 if type == "computer_call" {
                     let callID = item["call_id"] as? String ?? ""
+                    // The model planned this call against the screen BEFORE
+                    // the app it just opened came to the front. Executing it
+                    // now would aim stale coordinates at the new app; return
+                    // the fresh screenshot and let the model re-plan.
+                    if let openedAppThisTurn, let current = lastFrame {
+                        callbacks.onAction("deferred computer_call: re-planning after opening \(openedAppThisTurn)")
+                        history.append([
+                            "type": "computer_call_output",
+                            "call_id": callID,
+                            "output": [
+                                "type": "computer_screenshot",
+                                "image_url": current.dataURL,
+                                "detail": "original"
+                            ]
+                        ])
+                        continue
+                    }
                     var actions = item["actions"] as? [[String: Any]] ?? []
                     if actions.isEmpty, let single = item["action"] as? [String: Any] {
                         actions = [single]
@@ -231,6 +254,7 @@ final class AgentRunner {
                         callbacks.onAction("open_app: \(appName) -> \(result.message)")
                         if result.ok {
                             openedAppName = appName
+                            openedAppThisTurn = appName
                             // Give the app a moment to come to the front
                             // before the follow-up screenshot below is taken
                             // (a failed lookup needs no such wait).
@@ -283,10 +307,12 @@ final class AgentRunner {
             // Budget exhausted without a final answer: give the host a
             // chance to extend (the native client pauses on quota instead
             // of discarding the task). Default (CLI) keeps the old behavior.
+            hitStepLimit = true
             if token.isCancelled { break }
             guard let onStepLimitReached = callbacks.onStepLimitReached else { break }
             callbacks.onStatus(.waitingForConfirmation)
             guard await onStepLimitReached(requestCount) else { break }
+            hitStepLimit = false
             stepBudget += maxSteps
         }
 

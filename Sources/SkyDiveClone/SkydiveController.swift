@@ -51,6 +51,12 @@ final class SkydiveController: ObservableObject {
     private var context: [(role: String, text: String)] = []
     private var isSpeakingOutput = false
     private var realtimeActive = false
+    /// Bumped whenever listening stops or the session resets, so a voice
+    /// result that was still in flight cannot submit afterwards.
+    private var voiceEpoch = 0
+    /// Epoch captured when the current realtime utterance started (first
+    /// partial); a final transcript from an older epoch is dropped.
+    private var realtimeUtteranceEpoch: Int?
     private var totalInputTokens = 0
     private var totalOutputTokens = 0
     private var currentInstruction = ""
@@ -71,10 +77,18 @@ final class SkydiveController: ObservableObject {
             imageMaxWidth: config.imageMaxWidth,
             jpegQuality: config.jpegQuality,
             speed: config.actionSpeed,
-            saveFramesDirectory: saveFramesDirectory
+            saveFramesDirectory: saveFramesDirectory,
+            multiDisplayEnabled: config.multiDisplayEnabled
         )
         self.runner = AgentRunner(client: client, config: config)
         self.logger = SessionLogger(directory: config.logDirectory)
+        self.driver.onMultiDisplayActivated = { [weak self] in
+            Task { @MainActor in
+                guard let self else { return }
+                self.logger.log("multi_display_notice", [:])
+                self.permissionWarning = "Multi-display is on: screenshots include every connected display. Set SKYDIVE_MULTI_DISPLAY=0 to limit capture to the main display."
+            }
+        }
         setupCallbacks()
     }
 
@@ -103,11 +117,33 @@ final class SkydiveController: ObservableObject {
             Task { @MainActor in
                 guard let self, self.realtimeActive, self.voice.isRunning,
                       !self.isBusy, !self.isSpeakingOutput else { return }
+                if self.realtimeUtteranceEpoch == nil { self.realtimeUtteranceEpoch = self.voiceEpoch }
                 self.status = .hearing(partial)
             }
         }
         realtimeVoice.onFinal = { [weak self] text in
-            Task { @MainActor in self?.handleVoiceTranscript(text, source: "realtime") }
+            Task { @MainActor in
+                guard let self else { return }
+                let utteranceEpoch = self.realtimeUtteranceEpoch
+                self.realtimeUtteranceEpoch = nil
+                // The utterance began before the microphone was toggled or
+                // the session reset: its transcript is stale.
+                if let utteranceEpoch, utteranceEpoch != self.voiceEpoch {
+                    self.logger.log("voice_transcript_dropped", ["reason": "stale_epoch", "source": "realtime"])
+                    if self.isHearingStatus { self.status = self.voice.isRunning ? .listening : .idle }
+                    return
+                }
+                self.handleVoiceTranscript(text, source: "realtime")
+            }
+        }
+        realtimeVoice.onTranscriptionFailed = { [weak self] message in
+            Task { @MainActor in
+                guard let self else { return }
+                self.logger.log("voice_transcription_failed", ["message": message])
+                if self.isHearingStatus, self.voice.isRunning, !self.isBusy {
+                    self.status = .listening
+                }
+            }
         }
         realtimeVoice.onFailure = { [weak self] message in
             Task { @MainActor in
@@ -320,6 +356,7 @@ final class SkydiveController: ObservableObject {
 
     func toggleMicrophone() {
         if voice.isRunning {
+            voiceEpoch += 1
             realtimeVoice.disconnect()
             realtimeActive = false
             voice.setSegmentsSuppressed(false)
@@ -327,6 +364,7 @@ final class SkydiveController: ObservableObject {
             isMicrophoneOn = false
             if status == .listening || isHearingStatus { status = .idle }
         } else {
+            voiceEpoch += 1
             Task { [weak self] in
                 guard let self else { return }
                 do {
@@ -368,6 +406,7 @@ final class SkydiveController: ObservableObject {
     }
 
     func resetSession() {
+        voiceEpoch += 1
         if isBusy || activeToken != nil {
             stopTask()
         }
@@ -410,6 +449,12 @@ final class SkydiveController: ObservableObject {
     }
 
     private func handleVoiceTranscript(_ text: String, source: String) {
+        // A result already queued when the user stopped the microphone (or
+        // reset the session) must not turn into a task after the fact.
+        guard voice.isRunning else {
+            logger.log("voice_transcript_dropped", ["reason": "microphone_off", "source": source])
+            return
+        }
         guard !isBusy, !isSpeakingOutput else { return }
         logger.log("voice_transcript", ["text": text, "source": source])
         submit(text)
@@ -418,10 +463,16 @@ final class SkydiveController: ObservableObject {
     private func handleVoiceSegment(_ wav: Data) {
         guard !isBusy, !isSpeakingOutput else { return }
         status = .transcribing
+        let epoch = voiceEpoch
         Task { [weak self] in
             guard let self else { return }
             do {
                 let text = try await self.client.transcribe(wavData: wav)
+                guard epoch == self.voiceEpoch, self.voice.isRunning else {
+                    self.logger.log("voice_transcript_dropped", ["reason": "stale_epoch", "source": "segment"])
+                    if !self.voice.isRunning, self.status == .transcribing { self.status = .idle }
+                    return
+                }
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !trimmed.isEmpty else {
                     self.status = self.voice.isRunning ? .listening : .idle
@@ -454,7 +505,7 @@ final class SkydiveController: ObservableObject {
             if context.count > 6 { context.removeFirst(context.count - 6) }
             sessionLabel = String(instruction.prefix(34))
         }
-        status = result.stopped ? .stopped : .finished
+        status = (result.stopped || result.stepLimitReached) ? .stopped : .finished
         logger.log("assistant_text", [
             "text": finalText,
             "requests": result.requests,
@@ -462,7 +513,8 @@ final class SkydiveController: ObservableObject {
             "overlay_commands": result.overlayCommands,
             "input_tokens": result.inputTokens,
             "output_tokens": result.outputTokens,
-            "stopped": result.stopped
+            "stopped": result.stopped,
+            "step_limit_reached": result.stepLimitReached
         ])
         onBusyChanged?(false)
         onTaskFinished?(result, nil)
@@ -471,7 +523,7 @@ final class SkydiveController: ObservableObject {
             startSpeaking(finalText)
         } else {
             setVoicePaused(false)
-            if voice.isRunning && !result.stopped {
+            if voice.isRunning && !result.stopped && !result.stepLimitReached {
                 status = .listening
             }
         }

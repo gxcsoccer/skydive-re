@@ -9,6 +9,7 @@ enum RealtimeEvent: Equatable {
     case speechStopped
     case transcriptionDelta(String)
     case transcriptionCompleted(String)
+    case transcriptionFailed(String)
     case error(String)
     case other(String)
 }
@@ -104,6 +105,9 @@ enum RealtimeAudio {
             return .transcriptionDelta(object["delta"] as? String ?? "")
         case "conversation.item.input_audio_transcription.completed":
             return .transcriptionCompleted(object["transcript"] as? String ?? "")
+        case "conversation.item.input_audio_transcription.failed":
+            let message = (object["error"] as? [String: Any])?["message"] as? String
+            return .transcriptionFailed(message ?? "transcription failed")
         case "error":
             let message = (object["error"] as? [String: Any])?["message"] as? String
             return .error(message ?? "unknown realtime error")
@@ -192,6 +196,7 @@ final class RealtimeVoiceService {
     var onReady: (() -> Void)?
     var onPartial: ((String) -> Void)?
     var onFinal: ((String) -> Void)?
+    var onTranscriptionFailed: ((String) -> Void)?
     var onFailure: ((String) -> Void)?
 
     private var task: URLSessionWebSocketTask?
@@ -292,10 +297,13 @@ final class RealtimeVoiceService {
     }
 
     /// Feed one microphone buffer. Safe to call from any queue; conversion,
-    /// batching and ordering happen on the service queue.
+    /// batching and ordering happen on the service queue. Audio arriving
+    /// while the handshake is still in flight is buffered (bounded) and
+    /// flushed on ready, so speaking the moment the mic opens no longer
+    /// loses the first utterance.
     func sendBuffer(_ buffer: AVAudioPCMBuffer) {
         queue.async {
-            guard self.ready else { return }
+            guard self.task != nil, !self.failed, !self.closingIntentionally else { return }
             if let pcm = self.convertLocked(buffer) {
                 self.enqueueLocked(pcm)
             }
@@ -351,14 +359,15 @@ final class RealtimeVoiceService {
         }
         // Bound the backlog: if the network stalls, drop the oldest audio
         // rather than growing memory and transcribing stale speech later.
-        while queuedFrames.count > 10 {
+        // 30 frames ≈ 3 s also covers the handshake window.
+        while queuedFrames.count > 30 {
             queuedFrames.removeFirst()
         }
         flushLocked()
     }
 
     private func flushLocked() {
-        guard let task else { return }
+        guard ready, let task else { return }
         while inFlightSends < 3, !queuedFrames.isEmpty {
             let frame = queuedFrames.removeFirst()
             let payload = RealtimeAudio.appendEvent(pcm: frame)
@@ -441,7 +450,13 @@ final class RealtimeVoiceService {
             }
         case .sessionReady:
             ready = true
+            flushLocked()
             notify { self.onReady?() }
+        case .transcriptionFailed(let message):
+            // One bad utterance must not kill the stream (that is what
+            // onFailure is for), but the dangling partial has to go.
+            partialText = ""
+            notify { self.onTranscriptionFailed?(message) }
         case .speechStarted:
             // A new utterance begins: never let a previous, never-completed
             // partial bleed into this one's live text.
