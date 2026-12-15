@@ -63,6 +63,10 @@ final class AgentRunner {
         var actionCount = 0
         var overlayCount = 0
         var hitStepLimit = false
+        /// computer_calls skipped because the screen changed underneath
+        /// them (post-open re-plan); history pruning must not later
+        /// summarize these as "executed".
+        var deferredCallIDs = Set<String>()
         var totalInput = 0
         var totalOutput = 0
         var finalText = ""
@@ -121,7 +125,7 @@ final class AgentRunner {
             callbacks.onStatus(.thinking)
             debugLog("runner: request \(requestCount) -> responses")
             let response = try await client.responses(
-                input: Self.wireInput(history),
+                input: Self.wireInput(history, deferredCallIDs: deferredCallIDs),
                 instructions: AgentTools.instructions,
                 tools: AgentTools.tools
             )
@@ -170,6 +174,7 @@ final class AgentRunner {
                     // now would aim stale coordinates at the new app; return
                     // the fresh screenshot and let the model re-plan.
                     if let openedAppThisTurn, let current = lastFrame {
+                        deferredCallIDs.insert(callID)
                         callbacks.onAction("deferred computer_call: re-planning after opening \(openedAppThisTurn)")
                         history.append([
                             "type": "computer_call_output",
@@ -284,20 +289,30 @@ final class AgentRunner {
                     ])
                     // A function result alone leaves the model looking at a
                     // stale screenshot; attach the post-open screen so it can
-                    // continue in the app immediately.
+                    // continue in the app immediately. If the screen cannot
+                    // be captured at all, the model would keep planning
+                    // against the pre-open screenshot while its clicks land
+                    // on the newly opened app — stop instead of guessing.
                     if let openedAppName {
-                        if let fresh = try? await driver.captureFrame() {
-                            lastFrame = fresh
-                            frame = fresh
-                            callbacks.onFrame?(fresh)
-                            followUps.append([
-                                "role": "user",
-                                "content": [
-                                    ["type": "input_text", "text": "Screenshot after opening \(openedAppName). Continue the task in this app."],
-                                    ["type": "input_image", "image_url": fresh.dataURL, "detail": "original"]
-                                ]
-                            ])
+                        var fresh: CapturedFrame?
+                        for attempt in 0..<3 {
+                            fresh = try? await driver.captureFrame()
+                            if fresh != nil { break }
+                            if attempt < 2 { await sleepMilliseconds(300) }
                         }
+                        guard let fresh else {
+                            return finish("Opened \(openedAppName), but the screen could not be captured afterwards, so I stopped before clicking anything.", stopped: true)
+                        }
+                        lastFrame = fresh
+                        frame = fresh
+                        callbacks.onFrame?(fresh)
+                        followUps.append([
+                            "role": "user",
+                            "content": [
+                                ["type": "input_text", "text": "Screenshot after opening \(openedAppName). Continue the task in this app."],
+                                ["type": "input_image", "image_url": fresh.dataURL, "detail": "original"]
+                            ]
+                        ])
                     }
                 }
             }
@@ -330,7 +345,7 @@ final class AgentRunner {
     /// `computer_call_output` pairs are collapsed into a one-line text summary
     /// of the actions that were executed. (Replacing a screenshot with a
     /// placeholder string is rejected by the API — the pair must go together.)
-    static func wireInput(_ history: [[String: Any]], keepScreenshots: Int = 2) -> [[String: Any]] {
+    static func wireInput(_ history: [[String: Any]], keepScreenshots: Int = 2, deferredCallIDs: Set<String> = []) -> [[String: Any]] {
         func isImageBearing(_ item: [String: Any]) -> Bool {
             if item["type"] as? String == "computer_call_output" { return true }
             if let content = item["content"] as? [[String: Any]] {
@@ -381,11 +396,14 @@ final class AgentRunner {
             guard dropped.contains(index) else { result.append(item); continue }
             if item["type"] as? String == "computer_call_output" {
                 let callID = item["call_id"] as? String ?? ""
+                let text = deferredCallIDs.contains(callID)
+                    ? "[That step was NOT executed: the screen changed first, so it was skipped and re-planned from a fresh screenshot. Its screenshot is omitted; a newer screenshot follows.]"
+                    : "[Earlier step executed: \(summaries[callID] ?? "screenshot"). Its screenshot is omitted; a newer screenshot follows.]"
                 result.append([
                     "role": "user",
                     "content": [[
                         "type": "input_text",
-                        "text": "[Earlier step executed: \(summaries[callID] ?? "screenshot"). Its screenshot is omitted; a newer screenshot follows.]"
+                        "text": text
                     ]]
                 ])
             } else if var content = item["content"] as? [[String: Any]] {

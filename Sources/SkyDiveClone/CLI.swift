@@ -311,7 +311,8 @@ enum CLI {
             imageMaxWidth: config.imageMaxWidth,
             jpegQuality: config.jpegQuality,
             speed: speed,
-            saveFramesDirectory: saveFramesDirectory
+            saveFramesDirectory: saveFramesDirectory,
+            multiDisplayEnabled: config.multiDisplayEnabled
         )
         let client = OpenAIClient(config: config)
         let runner = AgentRunner(client: client, config: config, maxSteps: maxSteps)
@@ -464,6 +465,44 @@ enum CLI {
         try check(peeked.actions.isEmpty && peeked.peekedDisplayID == 2, "dict drag starting on thumbnail peeks instead of dragging")
         let arrayDrag: [[String: Any]] = [["type": "drag", "path": [[720, 465], [730, 470]]]]
         try check(RealDesktopDriver.translate(arrayDrag, layout: layout).actions.count == 1, "array drag inside active view still passes")
+        // A drag that also carries x/y keys must have its path verified,
+        // not just the x/y rewritten; string coordinates parse (the
+        // executor accepts them), so they must be verified too; and a
+        // drag with any unverifiable point must be dropped, never passed
+        // through with composite coordinates.
+        let xyDrag: [[String: Any]] = [["type": "drag", "x": 100, "y": 100, "path": [["x": 100, "y": 100], ["x": 100, "y": 1000]]]]
+        try check(RealDesktopDriver.translate(xyDrag, layout: layout).actions.isEmpty, "drag carrying x/y crossing strip is dropped via path")
+        let stringDrag: [[String: Any]] = [["type": "drag", "path": [["x": "100", "y": "100"], ["x": "100", "y": "1000"]]]]
+        try check(RealDesktopDriver.translate(stringDrag, layout: layout).actions.isEmpty, "string-coordinate drag crossing strip is dropped")
+        let brokenDrag: [[String: Any]] = [["type": "drag", "path": [["x": 100, "y": 100], ["x": "east", "y": 200]]]]
+        try check(RealDesktopDriver.translate(brokenDrag, layout: layout).actions.isEmpty, "drag with unverifiable point is dropped")
+
+        // Deferred (skipped) computer calls must not be summarized to the
+        // model as executed when history is pruned.
+        let deferredHistory: [[String: Any]] = [
+            ["role": "user", "content": [["type": "input_text", "text": "task"], ["type": "input_image", "image_url": "data:image/jpeg;base64,AAA", "detail": "original"]]],
+            ["type": "computer_call", "call_id": "c1", "actions": [["type": "click", "x": 1, "y": 2]]],
+            ["type": "computer_call_output", "call_id": "c1", "output": ["type": "computer_screenshot", "image_url": "data:image/jpeg;base64,BBB", "detail": "original"]],
+            ["type": "computer_call", "call_id": "c2", "actions": [["type": "click", "x": 3, "y": 4]]],
+            ["type": "computer_call_output", "call_id": "c2", "output": ["type": "computer_screenshot", "image_url": "data:image/jpeg;base64,CCC", "detail": "original"]],
+            ["type": "computer_call", "call_id": "c3", "actions": [["type": "click", "x": 5, "y": 6]]],
+            ["type": "computer_call_output", "call_id": "c3", "output": ["type": "computer_screenshot", "image_url": "data:image/jpeg;base64,DDD", "detail": "original"]]
+        ]
+        let deferredWire = AgentRunner.wireInput(deferredHistory, deferredCallIDs: ["c1"])
+        let deferredTexts = deferredWire.compactMap { item -> String? in
+            guard let content = item["content"] as? [[String: Any]] else { return nil }
+            return content.first?["text"] as? String
+        }
+        try check(deferredTexts.contains { $0.contains("NOT executed") }, "deferred call prunes to NOT executed summary")
+        try check(!deferredTexts.contains { $0.contains("Earlier step executed: click") && $0.contains("1") }, "deferred call is never summarized as executed")
+
+        // Voice double-delivery (segment + realtime) submits only once.
+        var deduper = VoiceSubmissionDeduper()
+        let t0 = Date()
+        try check(deduper.shouldSubmit("Open the door.", now: t0), "voice deduper accepts first delivery")
+        try check(!deduper.shouldSubmit("open the door", now: t0.addingTimeInterval(2)), "voice deduper drops second delivery of same utterance")
+        try check(deduper.shouldSubmit("Close the window", now: t0.addingTimeInterval(3)), "voice deduper accepts a different utterance")
+        try check(deduper.shouldSubmit("Open the door", now: t0.addingTimeInterval(20)), "voice deduper accepts a repeat after the window")
 
         // Composite builder over synthetic frames (multi-display path)
         func syntheticFrame(id: CGDirectDisplayID, frame: CGRect, red: CGFloat) -> CapturedFrame? {
