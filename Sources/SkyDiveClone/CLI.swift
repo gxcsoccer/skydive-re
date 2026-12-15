@@ -41,7 +41,7 @@ enum CLI {
     static func isCLIMode(_ arguments: [String]) -> Bool {
         arguments.contains { arg in
             ["--help", "-h", "--version", "--doctor", "--capture", "--mock-e2e", "--selftest",
-             "--transcribe", "--task", "--exec-actions"].contains(arg)
+             "--transcribe", "--task", "--exec-actions", "--bench-capture"].contains(arg)
         }
     }
 
@@ -63,6 +63,9 @@ enum CLI {
             }
             if let index = arguments.firstIndex(of: "--capture") {
                 return try await runCapture(arguments: arguments, index: index)
+            }
+            if let index = arguments.firstIndex(of: "--bench-capture") {
+                return try await runBenchCapture(arguments: arguments, index: index)
             }
             if arguments.contains("--mock-e2e") {
                 return try await runMockE2E(arguments: arguments)
@@ -157,6 +160,30 @@ enum CLI {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try ScreenCaptureService.saveJPEG(frame, to: url)
         print("saved \(url.path) \(frame.imageWidth)x\(frame.imageHeight) \(frame.data.count) bytes mapping=\(frame.mapping)")
+        return 0
+    }
+
+    // MARK: - Bench capture
+
+    /// Captures N frames in one process and reports per-frame latency.
+    /// Used to A/B capture implementations (one-shot vs streaming) fairly,
+    /// since a fresh process per capture hides warm-up effects.
+    private static func runBenchCapture(arguments: [String], index: Int) async throws -> Int32 {
+        let count = (index + 1 < arguments.count ? Int(arguments[index + 1]) : nil) ?? 10
+        let config = try Config.load(requireKey: false)
+        let service = ScreenCaptureService()
+        var times: [Double] = []
+        for i in 0..<count {
+            let start = Date()
+            let frame = try await service.capturePrimaryDisplay(maxWidth: config.imageMaxWidth, quality: config.jpegQuality)
+            let ms = Date().timeIntervalSince(start) * 1000
+            times.append(ms)
+            print(String(format: "frame %d: %.1f ms (%dx%d, %d bytes)", i + 1, ms, frame.imageWidth, frame.imageHeight, frame.data.count))
+        }
+        let sorted = times.sorted()
+        let avg = times.reduce(0, +) / Double(max(1, times.count))
+        let p50 = sorted[sorted.count / 2]
+        print(String(format: "bench-capture: n=%d avg=%.1f ms p50=%.1f ms first=%.1f ms", times.count, avg, p50, times.first ?? 0))
         return 0
     }
 
