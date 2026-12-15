@@ -56,7 +56,7 @@ enum AgentTools {
         [
             "type": "function",
             "name": "skydive_open_app",
-            "description": "Launch or bring to front a macOS app by name (for example \"NeteaseMusic\", \"网易云音乐\", \"Safari\", \"Notes\"). Searches /Applications, /System/Applications and ~/Applications, matching English and localized bundle names. Prefer this over Spotlight when you need to open or switch apps. After it succeeds, your next screenshot shows the app; continue the task from there.",
+            "description": "Launch or bring to front a macOS app by name (for example \"NeteaseMusic\", \"网易云音乐\", \"Safari\", \"Notes\"). Searches /Applications, /Applications/Utilities, /System/Applications, /System/Applications/Utilities, /System/Library/CoreServices and ~/Applications, matching English and localized bundle names. Prefer this over Spotlight when you need to open or switch apps. After it succeeds, your next screenshot shows the app; continue the task from there.",
             "parameters": [
                 "type": "object",
                 "properties": [
