@@ -79,9 +79,11 @@ final class ScreenCaptureService: NSObject, SCStreamDelegate {
         ) else { return 0 }
         context.interpolationQuality = .low
         context.draw(image, in: CGRect(x: 0, y: 0, width: side, height: side))
+        // Full scan of the 4 KB thumbnail: sparse sampling (every 64th
+        // byte = only red channels) missed small/localized changes.
         var hash = pixels.count
-        for index in stride(from: 0, to: pixels.count, by: 64) {
-            hash = hash &* 31 &+ Int(pixels[index])
+        for byte in pixels {
+            hash = hash &* 31 &+ Int(byte)
         }
         return hash
     }

@@ -457,6 +457,7 @@ enum CLI {
            let f2 = syntheticFrame(id: 2, frame: CGRect(x: 800, y: 0, width: 800, height: 600), red: 0.2),
            let composite = RealDesktopDriver.makeComposite(frames: [f1, f2], activeDisplayID: 2) {
             try check(composite.imageWidth == 400 && composite.imageHeight > 300 && composite.compositeLayout != nil, "composite builder produces laid-out frame")
+            try check(composite.compositeLayout?.activeDisplayID == 2, "composite builder honors requested display without mouse tracking")
         }
 
         // wireInput must never send more than one user image (computer tool rejects it)

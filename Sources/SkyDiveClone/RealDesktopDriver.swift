@@ -144,23 +144,31 @@ final class RealDesktopDriver: DesktopDriver {
     /// Builds the composite screenshot: active display large, thumbnails of
     /// every display below (active one's thumbnail outlined in red, like
     /// the native red thumbnail outline).
+    /// Convenience builder without mouse tracking: the requested display
+    /// is always the large one. Used by tests and one-shot composites.
     static func makeComposite(frames: [CapturedFrame], activeDisplayID requestedActive: CGDirectDisplayID?) -> CapturedFrame? {
         var tracker: CGDirectDisplayID?
-        return makeComposite(frames: frames, activeDisplayID: requestedActive, lastMouseDisplayID: &tracker)
+        return makeComposite(frames: frames, activeDisplayID: requestedActive, lastMouseDisplayID: &tracker, followsMouse: false)
     }
 
     static func makeComposite(
         frames: [CapturedFrame],
         activeDisplayID requestedActive: CGDirectDisplayID?,
-        lastMouseDisplayID: inout CGDirectDisplayID?
+        lastMouseDisplayID: inout CGDirectDisplayID?,
+        followsMouse: Bool = true
     ) -> CapturedFrame? {
         guard frames.count > 1 else { return frames.first }
         // The large view follows the mouse by default (native behavior),
         // but a peeked display stays large until the mouse actually crosses
         // to another display — peek does not move the mouse, so the mouse's
         // display must not immediately win again on the next frame.
-        let mouse = CGEvent(source: nil)?.location ?? .zero
-        let mouseDisplayID = frames.first { $0.displayFrame.contains(mouse) }?.displayID
+        let mouseDisplayID: CGDirectDisplayID?
+        if followsMouse {
+            let mouse = CGEvent(source: nil)?.location ?? .zero
+            mouseDisplayID = frames.first { $0.displayFrame.contains(mouse) }?.displayID
+        } else {
+            mouseDisplayID = nil
+        }
         var activeIndex = Self.resolveActiveIndex(
             frames: frames,
             mouseDisplayID: mouseDisplayID,

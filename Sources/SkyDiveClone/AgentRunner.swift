@@ -229,10 +229,14 @@ final class AgentRunner {
                         let result = await driver.openApp(name: appName)
                         outputString = compactJSONString(["ok": result.ok, "message": result.message])
                         callbacks.onAction("open_app: \(appName) -> \(result.message)")
-                        if result.ok { openedAppName = appName }
-                        // Give the app a moment to come to the front before
-                        // the follow-up screenshot below is taken.
-                        await sleepMilliseconds(600)
+                        if result.ok {
+                            openedAppName = appName
+                            // Give the app a moment to come to the front
+                            // before the follow-up screenshot below is taken
+                            // (a failed lookup needs no such wait).
+                            await sleepMilliseconds(600)
+                            if token.isCancelled { return finish("", stopped: true) }
+                        }
                     } else if name == "skydive_overlay" {
                         let parsed = (try? JSONSerialization.jsonObject(with: Data(argumentsString.utf8))) as? [String: Any]
                         let commands = parsed?["commands"] as? [String] ?? []
