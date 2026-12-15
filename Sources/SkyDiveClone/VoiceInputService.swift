@@ -1,0 +1,227 @@
+import Foundation
+import AVFoundation
+
+enum PCM16WAV {
+    static func encode(samples: [Float], sampleRate: Int) -> Data {
+        let clamped = samples.map { max(-1.0, min(1.0, $0)) }
+        let dataSize = clamped.count * 2
+        var data = Data(capacity: 44 + dataSize)
+        func appendASCII(_ text: String) { data.append(text.data(using: .ascii)!) }
+        func appendUInt32LE(_ value: UInt32) {
+            var v = value.littleEndian
+            withUnsafeBytes(of: &v) { data.append(contentsOf: $0) }
+        }
+        func appendUInt16LE(_ value: UInt16) {
+            var v = value.littleEndian
+            withUnsafeBytes(of: &v) { data.append(contentsOf: $0) }
+        }
+        appendASCII("RIFF")
+        appendUInt32LE(UInt32(36 + dataSize))
+        appendASCII("WAVE")
+        appendASCII("fmt ")
+        appendUInt32LE(16)
+        appendUInt16LE(1) // PCM
+        appendUInt16LE(1) // mono
+        appendUInt32LE(UInt32(sampleRate))
+        appendUInt32LE(UInt32(sampleRate * 2))
+        appendUInt16LE(2)
+        appendUInt16LE(16)
+        appendASCII("data")
+        appendUInt32LE(UInt32(dataSize))
+        for sample in clamped {
+            let scaled = sample < 0 ? sample * 32768.0 : sample * 32767.0
+            let value = Int16(max(-32768.0, min(32767.0, scaled.rounded())))
+            var v = value.littleEndian
+            withUnsafeBytes(of: &v) { data.append(contentsOf: $0) }
+        }
+        return data
+    }
+}
+
+/// Energy-based voice activity detector that emits one 16-bit mono WAV per spoken segment.
+final class VoiceActivityDetector {
+    private let sampleRate: Double
+    private let threshold: Float
+    private let silenceDuration: Double
+    private let minSpeechDuration: Double
+    private let maxSegmentDuration: Double
+    private let preRollBufferCount = 3
+
+    private var preRoll: [[Float]] = []
+    private var active = false
+    private var segment: [Float] = []
+    private var speechStartedAt: Double = 0
+    private var lastSpeechAt: Double = 0
+
+    init(
+        sampleRate: Double,
+        threshold: Float = 0.012,
+        silenceDuration: Double = 0.85,
+        minSpeechDuration: Double = 0.35,
+        maxSegmentDuration: Double = 16.0
+    ) {
+        self.sampleRate = sampleRate
+        self.threshold = threshold
+        self.silenceDuration = silenceDuration
+        self.minSpeechDuration = minSpeechDuration
+        self.maxSegmentDuration = maxSegmentDuration
+    }
+
+    func reset() {
+        preRoll.removeAll()
+        segment.removeAll()
+        active = false
+        speechStartedAt = 0
+        lastSpeechAt = 0
+    }
+
+    /// Feed one buffer. Returns WAV data when a complete spoken segment ends.
+    func process(samples: [Float], timestamp: Double) -> Data? {
+        guard !samples.isEmpty else { return nil }
+        let rms = Self.rms(samples)
+        let voiced = rms >= threshold
+        if !active {
+            preRoll.append(samples)
+            if preRoll.count > preRollBufferCount { preRoll.removeFirst() }
+            if voiced {
+                active = true
+                speechStartedAt = timestamp
+                lastSpeechAt = timestamp
+                segment = preRoll.flatMap { $0 }
+                preRoll.removeAll()
+            }
+            return nil
+        }
+
+        segment.append(contentsOf: samples)
+        if voiced { lastSpeechAt = timestamp }
+        let duration = Double(segment.count) / sampleRate
+        let silence = timestamp - lastSpeechAt
+        if (silence >= silenceDuration && duration >= minSpeechDuration) || duration >= maxSegmentDuration {
+            let finished = segment
+            reset()
+            return PCM16WAV.encode(samples: finished, sampleRate: Int(sampleRate))
+        }
+        // If a short noise blip never becomes speech, discard it rather than growing forever.
+        if silence >= 2.0 && duration < minSpeechDuration {
+            reset()
+        }
+        return nil
+    }
+
+    static func rms(_ samples: [Float]) -> Float {
+        guard !samples.isEmpty else { return 0 }
+        var sum: Float = 0
+        for value in samples { sum += value * value }
+        return sqrt(sum / Float(samples.count))
+    }
+}
+
+final class VoiceInputService {
+    private let engine = AVAudioEngine()
+    private let processingQueue = DispatchQueue(label: "com.skydiveclone.voice")
+    private var detector: VoiceActivityDetector?
+    private var running = false
+    private var paused = false
+    private var sampleRate: Double = 48000
+    private var hasTap = false
+
+    var onSegment: ((Data) -> Void)?
+    var onLevel: ((Float) -> Void)?
+    var onStateChange: ((Bool) -> Void)?
+    var onError: ((String) -> Void)?
+
+    var isRunning: Bool { running }
+
+    static var authorizationStatus: AVAuthorizationStatus {
+        AVCaptureDevice.authorizationStatus(for: .audio)
+    }
+
+    static func requestPermission() async -> Bool {
+        await withCheckedContinuation { continuation in
+            AVCaptureDevice.requestAccess(for: .audio) { granted in
+                continuation.resume(returning: granted)
+            }
+        }
+    }
+
+    func setPaused(_ value: Bool) {
+        processingQueue.async {
+            self.paused = value
+            if value { self.detector?.reset() }
+        }
+    }
+
+    func start() async throws {
+        if running { return }
+        switch VoiceInputService.authorizationStatus {
+        case .authorized:
+            break
+        case .notDetermined:
+            let granted = await VoiceInputService.requestPermission()
+            if !granted {
+                throw SkydiveError.message("Microphone permission was declined. Enable it in System Settings → Privacy & Security → Microphone.")
+            }
+        default:
+            throw SkydiveError.message("Microphone permission is missing. Enable Microphone for Skydive Clone in System Settings.")
+        }
+
+        let input = engine.inputNode
+        let format = input.inputFormat(forBus: 0)
+        guard format.sampleRate > 0, format.channelCount > 0 else {
+            throw SkydiveError.message("No usable microphone input format was reported.")
+        }
+        sampleRate = format.sampleRate
+        detector = VoiceActivityDetector(sampleRate: format.sampleRate)
+        hasTap = true
+        input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
+            guard let self else { return }
+            guard let channel = buffer.floatChannelData?[0] else { return }
+            let count = Int(buffer.frameLength)
+            guard count > 0 else { return }
+            let samples = Array(UnsafeBufferPointer(start: channel, count: count))
+            self.handle(samples: samples)
+        }
+        engine.prepare()
+        do {
+            try engine.start()
+        } catch {
+            input.removeTap(onBus: 0)
+            hasTap = false
+            throw SkydiveError.message("Could not start microphone capture: \(error.localizedDescription)")
+        }
+        running = true
+        paused = false
+        onStateChange?(true)
+    }
+
+    func stop() {
+        guard running else { return }
+        if hasTap {
+            engine.inputNode.removeTap(onBus: 0)
+            hasTap = false
+        }
+        engine.stop()
+        running = false
+        processingQueue.sync {
+            self.detector?.reset()
+            self.paused = false
+        }
+        onStateChange?(false)
+    }
+
+    private func handle(samples: [Float]) {
+        processingQueue.async {
+            if self.paused { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            let level = VoiceActivityDetector.rms(samples)
+            let wav = self.detector?.process(samples: samples, timestamp: now)
+            if let levelCallback = self.onLevel {
+                DispatchQueue.main.async { levelCallback(min(1, level * 12)) }
+            }
+            if let wav {
+                DispatchQueue.main.async { self.onSegment?(wav) }
+            }
+        }
+    }
+}

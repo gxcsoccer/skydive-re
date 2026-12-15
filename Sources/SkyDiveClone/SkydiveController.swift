@@ -1,0 +1,453 @@
+import Foundation
+import AppKit
+import Combine
+import CoreGraphics
+
+@MainActor
+final class SkydiveController: ObservableObject {
+    let config: Config
+    let client: OpenAIClient
+    let captureService: ScreenCaptureService
+    let executor: ActionExecutor
+    let overlay: OverlayController?
+    let voice: VoiceInputService
+    let speech: SpeechService
+    let driver: RealDesktopDriver
+    let runner: AgentRunner
+    let logger: SessionLogger
+
+    @Published var draft: String = ""
+    @Published var status: AgentStatus = .idle {
+        didSet {
+            guard oldValue != status else { return }
+            if isBusy {
+                overlay?.setStatus(status.text)
+            } else if status == .speaking {
+                overlay?.setStatus(status.text)
+            } else if !isSpeakingOutput {
+                overlay?.setStatus(nil)
+            }
+        }
+    }
+    @Published var isBusy = false
+    @Published var isMicrophoneOn = false
+    @Published var actionSpeed: ActionSpeed {
+        didSet { driver.speed = actionSpeed }
+    }
+    @Published var lastAssistantMessage = ""
+    @Published var lastUserMessage = ""
+    @Published var actionLog: [String] = []
+    @Published var usageSummary = ""
+    @Published var permissionWarning: String?
+    @Published var sessionLabel = "New session"
+
+    var onBusyChanged: ((Bool) -> Void)?
+    var onTaskFinished: ((AgentRunResult?, String?) -> Void)?
+
+    private var generation = 0
+    private var activeToken: CancellationToken?
+    private var activeTask: Task<Void, Never>?
+    private var context: [(role: String, text: String)] = []
+    private var isSpeakingOutput = false
+    private var totalInputTokens = 0
+    private var totalOutputTokens = 0
+    private var currentInstruction = ""
+
+    init(config: Config, enableOverlay: Bool = true, saveFramesDirectory: URL? = nil) {
+        self.config = config
+        self.actionSpeed = config.actionSpeed
+        self.client = OpenAIClient(config: config)
+        self.captureService = ScreenCaptureService()
+        self.executor = ActionExecutor()
+        self.overlay = enableOverlay ? OverlayController() : nil
+        self.voice = VoiceInputService()
+        self.speech = SpeechService()
+        self.driver = RealDesktopDriver(
+            captureService: captureService,
+            executor: executor,
+            overlay: overlay,
+            imageMaxWidth: config.imageMaxWidth,
+            jpegQuality: config.jpegQuality,
+            speed: config.actionSpeed,
+            saveFramesDirectory: saveFramesDirectory
+        )
+        self.runner = AgentRunner(client: client, config: config)
+        self.logger = SessionLogger(directory: config.logDirectory)
+        setupCallbacks()
+    }
+
+    private func setupCallbacks() {
+        voice.onSegment = { [weak self] wav in
+            Task { @MainActor in self?.handleVoiceSegment(wav) }
+        }
+        voice.onStateChange = { [weak self] on in
+            Task { @MainActor in
+                guard let self else { return }
+                self.isMicrophoneOn = on
+                if on && !self.isBusy && !self.isSpeakingOutput {
+                    self.status = .listening
+                } else if !on && self.status == .listening {
+                    self.status = .idle
+                }
+            }
+        }
+        voice.onError = { [weak self] message in
+            Task { @MainActor in self?.showError(message) }
+        }
+        speech.onFinish = { [weak self] in
+            Task { @MainActor in self?.finishSpeaking() }
+        }
+    }
+
+    // MARK: - Public actions
+
+    func submitDraft() {
+        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        draft = ""
+        submit(text)
+    }
+
+    func submit(_ rawText: String) {
+        let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+
+        permissionWarning = nil
+        if !ScreenCaptureService.isPreflightAuthorized {
+            let message = "Screen Recording permission is missing. Enable Skydive Clone in System Settings → Privacy & Security → Screen & System Audio Recording."
+            permissionWarning = message
+            status = .failed(message)
+            lastAssistantMessage = message
+            onTaskFinished?(nil, message)
+            return
+        }
+        if !ActionExecutor.isAccessibilityTrusted {
+            let message = "Accessibility permission is missing. Enable Skydive Clone in System Settings → Privacy & Security → Accessibility."
+            permissionWarning = message
+            status = .failed(message)
+            lastAssistantMessage = message
+            onTaskFinished?(nil, message)
+            return
+        }
+
+        let wasBusy = isBusy
+        var runContext = context
+        if wasBusy {
+            if !lastUserMessage.isEmpty {
+                runContext.append((role: "user", text: lastUserMessage))
+            }
+            activeToken?.cancel()
+            executor.releaseAll()
+            generation += 1
+        }
+        if isSpeakingOutput {
+            speech.stop()
+            isSpeakingOutput = false
+        }
+        generation += 1
+        let runGeneration = generation
+        let token = CancellationToken()
+        activeToken = token
+        currentInstruction = text
+        lastUserMessage = text
+        lastAssistantMessage = ""
+        actionLog.removeAll()
+        totalInputTokens = 0
+        totalOutputTokens = 0
+        usageSummary = ""
+        isBusy = true
+        driver.speed = actionSpeed
+        voice.setPaused(true)
+        overlay?.setStatus(status.text)
+        status = .capturing
+        onBusyChanged?(true)
+        logger.log("user_text", ["text": text, "steered": wasBusy])
+
+        var callbacks = AgentCallbacks()
+        callbacks.onStatus = { [weak self] newStatus in
+            Task { @MainActor in
+                guard let self, self.generation == runGeneration, !token.isCancelled else { return }
+                self.status = newStatus
+            }
+        }
+        callbacks.onAction = { [weak self] line in
+            Task { @MainActor in
+                guard let self, self.generation == runGeneration else { return }
+                self.actionLog.append(line)
+                if self.actionLog.count > 60 {
+                    self.actionLog.removeFirst(self.actionLog.count - 60)
+                }
+                self.logger.log("action", ["text": line])
+            }
+        }
+        callbacks.onUsage = { [weak self] input, output in
+            Task { @MainActor in
+                guard let self, self.generation == runGeneration else { return }
+                self.totalInputTokens += input
+                self.totalOutputTokens += output
+                self.usageSummary = "tokens: \(self.totalInputTokens) in / \(self.totalOutputTokens) out"
+            }
+        }
+        callbacks.onMessage = { [weak self] message in
+            Task { @MainActor in
+                guard let self, self.generation == runGeneration else { return }
+                self.lastAssistantMessage = message
+            }
+        }
+        callbacks.confirmSafety = { [weak self] messages in
+            guard let self else { return false }
+            return await self.promptSafetyConfirmation(messages)
+        }
+
+        let runner = self.runner
+        let driver = self.driver
+        activeTask = Task { [weak self] in
+            do {
+                let result = try await runner.run(
+                    instruction: text,
+                    context: runContext,
+                    driver: driver,
+                    token: token,
+                    callbacks: callbacks
+                )
+                await MainActor.run {
+                    self?.finish(result: result, generation: runGeneration, instruction: text)
+                }
+            } catch {
+                await MainActor.run {
+                    self?.fail(error: error, generation: runGeneration, token: token)
+                }
+            }
+        }
+    }
+
+    func stopTask() {
+        guard isBusy || activeToken != nil else {
+            if isSpeakingOutput {
+                stopSpeakingAndListen()
+            }
+            return
+        }
+        activeToken?.cancel()
+        executor.releaseAll()
+        generation += 1
+        activeToken = nil
+        isBusy = false
+        if isSpeakingOutput {
+            speech.stop()
+            isSpeakingOutput = false
+        }
+        voice.setPaused(false)
+        overlay?.hideCursor()
+        overlay?.setStatus(nil)
+        status = .stopped
+        lastAssistantMessage = "Stopped."
+        logger.log("stop", ["reason": "user_stop"])
+        onBusyChanged?(false)
+        onTaskFinished?(nil, nil)
+    }
+
+    /// Called by the global mouse/key monitor when physical user input takes over.
+    func userTookControl() {
+        guard isBusy else { return }
+        activeToken?.cancel()
+        executor.releaseAll()
+        generation += 1
+        activeToken = nil
+        isBusy = false
+        voice.setPaused(false)
+        overlay?.hideCursor()
+        overlay?.setStatus(nil)
+        status = .idle
+        lastAssistantMessage = "Paused because you moved the mouse or pressed a key. Give me a new instruction when you want me to continue."
+        logger.log("stop", ["reason": "user_takeover"])
+        onBusyChanged?(false)
+        onTaskFinished?(nil, nil)
+    }
+
+    func toggleMicrophone() {
+        if voice.isRunning {
+            voice.stop()
+            isMicrophoneOn = false
+            if status == .listening { status = .idle }
+        } else {
+            Task { [weak self] in
+                guard let self else { return }
+                do {
+                    try await self.voice.start()
+                    self.isMicrophoneOn = true
+                    if !self.isBusy && !self.isSpeakingOutput {
+                        self.status = .listening
+                    }
+                } catch {
+                    self.showError(error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    func toggleActionSpeed() {
+        switch actionSpeed {
+        case .deliberate: actionSpeed = .balanced
+        case .balanced: actionSpeed = .fast
+        case .fast: actionSpeed = .deliberate
+        }
+        driver.speed = actionSpeed
+        logger.log("speed", ["value": actionSpeed.rawValue])
+    }
+
+    func clearAnnotations() {
+        overlay?.clearAnnotations()
+        logger.log("overlay_clear")
+    }
+
+    func resetSession() {
+        if isBusy || activeToken != nil {
+            stopTask()
+        }
+        speech.stop()
+        isSpeakingOutput = false
+        generation += 1
+        context.removeAll()
+        lastUserMessage = ""
+        lastAssistantMessage = ""
+        actionLog.removeAll()
+        usageSummary = ""
+        totalInputTokens = 0
+        totalOutputTokens = 0
+        draft = ""
+        sessionLabel = "New session"
+        overlay?.clearAnnotations()
+        overlay?.hideCursor()
+        overlay?.setStatus(nil)
+        voice.setPaused(false)
+        status = voice.isRunning ? .listening : .idle
+        logger.log("session_reset")
+        onTaskFinished?(nil, nil)
+    }
+
+    func showError(_ message: String) {
+        permissionWarning = message
+        status = .failed(message)
+        lastAssistantMessage = message
+        onTaskFinished?(nil, message)
+    }
+
+    // MARK: - Voice
+
+    private func handleVoiceSegment(_ wav: Data) {
+        guard !isBusy, !isSpeakingOutput else { return }
+        status = .transcribing
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let text = try await self.client.transcribe(wavData: wav)
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else {
+                    self.status = self.voice.isRunning ? .listening : .idle
+                    return
+                }
+                self.logger.log("voice_transcript", ["text": trimmed])
+                self.submit(trimmed)
+            } catch {
+                if self.voice.isRunning { self.status = .listening }
+                self.permissionWarning = "Transcription failed: \(error.localizedDescription)"
+                self.logger.log("voice_error", ["message": error.localizedDescription])
+            }
+        }
+    }
+
+    // MARK: - Task completion
+
+    private func finish(result: AgentRunResult, generation runGeneration: Int, instruction: String) {
+        guard runGeneration == self.generation else { return }
+        activeToken = nil
+        isBusy = false
+        overlay?.hideCursor()
+        overlay?.setStatus(nil)
+        let finalText = result.finalText
+        if !finalText.isEmpty {
+            lastAssistantMessage = finalText
+            context.append((role: "user", text: instruction))
+            context.append((role: "assistant", text: finalText))
+            if context.count > 6 { context.removeFirst(context.count - 6) }
+            sessionLabel = String(instruction.prefix(34))
+        }
+        status = result.stopped ? .stopped : .finished
+        logger.log("assistant_text", [
+            "text": finalText,
+            "requests": result.requests,
+            "actions": result.actionsExecuted,
+            "overlay_commands": result.overlayCommands,
+            "input_tokens": result.inputTokens,
+            "output_tokens": result.outputTokens,
+            "stopped": result.stopped
+        ])
+        onBusyChanged?(false)
+        onTaskFinished?(result, nil)
+
+        if !result.stopped, config.speakResponses, voice.isRunning, !finalText.isEmpty {
+            startSpeaking(finalText)
+        } else {
+            voice.setPaused(false)
+            if voice.isRunning && !result.stopped {
+                status = .listening
+            }
+        }
+    }
+
+    private func fail(error: Error, generation runGeneration: Int, token: CancellationToken) {
+        guard runGeneration == self.generation, !token.isCancelled else { return }
+        activeToken = nil
+        isBusy = false
+        overlay?.hideCursor()
+        overlay?.setStatus(nil)
+        voice.setPaused(false)
+        let message = error.localizedDescription
+        logger.log("error", ["message": message])
+        if message == "cancelled" {
+            status = .stopped
+        } else {
+            status = .failed(message)
+            lastAssistantMessage = "Error: \(message)"
+        }
+        onBusyChanged?(false)
+        onTaskFinished?(nil, message == "cancelled" ? nil : message)
+    }
+
+    // MARK: - Speech output
+
+    private func startSpeaking(_ text: String) {
+        isSpeakingOutput = true
+        voice.setPaused(true)
+        status = .speaking
+        speech.speak(text)
+    }
+
+    private func finishSpeaking() {
+        guard isSpeakingOutput else { return }
+        isSpeakingOutput = false
+        voice.setPaused(false)
+        overlay?.setStatus(nil)
+        status = voice.isRunning ? .listening : .finished
+    }
+
+    private func stopSpeakingAndListen() {
+        speech.stop()
+        isSpeakingOutput = false
+        voice.setPaused(false)
+        overlay?.setStatus(nil)
+        status = voice.isRunning ? .listening : .finished
+    }
+
+    private func promptSafetyConfirmation(_ messages: [String]) async -> Bool {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Confirm this action?"
+        alert.informativeText = messages.joined(separator: "\n")
+        alert.addButton(withTitle: "Continue")
+        alert.addButton(withTitle: "Stop")
+        NSApp.activate(ignoringOtherApps: true)
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+}

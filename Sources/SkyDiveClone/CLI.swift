@@ -1,0 +1,431 @@
+import Foundation
+import CoreGraphics
+import ApplicationServices
+import AVFoundation
+
+enum CLI {
+    static let version = "0.1.0"
+
+    static let helpText = """
+    skydive — a native macOS recreation of ChatGPT/Codex Skydive
+
+    USAGE
+      skydive                         Launch the floating macOS app
+      skydive --task "..." [options]  Run one task headlessly on the real desktop
+      skydive --doctor [--online]     Check API key, permissions, display, and model access
+      skydive --capture PATH          Capture the primary display to a JPEG file
+      skydive --mock-e2e              Run the real OpenAI computer-use loop against a mock desktop
+      skydive --transcribe FILE.wav   Transcribe a WAV file with the configured model
+      skydive --exec-actions JSON     Developer utility: execute raw computer actions on this Mac
+      skydive --selftest              Run offline unit checks (no network or permissions needed)
+      skydive --help | --version
+
+    TASK OPTIONS
+      --max-steps N      Override the maximum number of model requests
+      --save-frames DIR  Save every screenshot and updated frame to DIR for debugging
+      --speed MODE       deliberate | balanced | fast
+      --no-overlay       Do not show screen annotations in headless mode
+
+    ENVIRONMENT / .env
+      OPENAI_API_KEY              Required for live tasks
+      SKYDIVE_MODEL               Default: gpt-6.1-terra
+      SKYDIVE_REASONING           Default: low
+      SKYDIVE_MAX_STEPS           Default: 24
+      SKYDIVE_IMAGE_MAX_WIDTH     Default: 1440
+      SKYDIVE_JPEG_QUALITY        Default: 0.72
+      SKYDIVE_ACTION_SPEED        deliberate | balanced | fast (default: balanced)
+      SKYDIVE_SPEAK               0 to disable spoken replies in the app
+      HTTPS_PROXY / SKYDIVE_PROXY Optional HTTP proxy if the system proxy is not enough
+    """
+
+    static func isCLIMode(_ arguments: [String]) -> Bool {
+        arguments.contains { arg in
+            ["--help", "-h", "--version", "--doctor", "--capture", "--mock-e2e", "--selftest",
+             "--transcribe", "--task", "--exec-actions"].contains(arg)
+        }
+    }
+
+    static func run(arguments: [String]) async -> Int32 {
+        if arguments.contains("--help") || arguments.contains("-h") {
+            print(helpText)
+            return 0
+        }
+        if arguments.contains("--version") {
+            print("skydive \(version)")
+            return 0
+        }
+        do {
+            if arguments.contains("--selftest") {
+                return try runSelfTest()
+            }
+            if arguments.contains("--doctor") {
+                return try await runDoctor(online: arguments.contains("--online"))
+            }
+            if let index = arguments.firstIndex(of: "--capture") {
+                return try await runCapture(arguments: arguments, index: index)
+            }
+            if arguments.contains("--mock-e2e") {
+                return try await runMockE2E(arguments: arguments)
+            }
+            if let index = arguments.firstIndex(of: "--transcribe") {
+                return try await runTranscribe(arguments: arguments, index: index)
+            }
+            if let index = arguments.firstIndex(of: "--exec-actions") {
+                return try await runRawActions(arguments: arguments, index: index)
+            }
+            if let index = arguments.firstIndex(of: "--task") {
+                return try await runTask(arguments: arguments, index: index)
+            }
+            print(helpText)
+            return 0
+        } catch {
+            stderrLine("error: \(error.localizedDescription)")
+            return 1
+        }
+    }
+
+    private static func value(after flag: String, in arguments: [String]) -> String? {
+        guard let index = arguments.firstIndex(of: flag), index + 1 < arguments.count else { return nil }
+        return arguments[index + 1]
+    }
+
+    // MARK: - Doctor
+
+    private static func runDoctor(online: Bool) async throws -> Int32 {
+        let config = try Config.load(requireKey: false)
+        print("SkyDive Clone doctor")
+        print("  version:              \(version)")
+        print("  .env file:            \(config.envFile ?? "not found")")
+        print("  API key configured:   \(config.apiKey.isEmpty ? "NO" : "yes")")
+        print("  base URL:             \(config.baseURL.absoluteString)")
+        print("  model:                \(config.model)")
+        print("  reasoning effort:     \(config.reasoningEffort)")
+        print("  transcribe model:     \(config.transcribeModel)")
+        print("  action speed:         \(config.actionSpeed.rawValue)")
+        print("  proxy override:       \(config.proxyURL ?? "using macOS system proxy settings")")
+        print("  screen permission:    \(ScreenCaptureService.isPreflightAuthorized ? "yes" : "NO")")
+        print("  accessibility:        \(ActionExecutor.isAccessibilityTrusted ? "yes" : "NO")")
+        let micStatus: String
+        switch VoiceInputService.authorizationStatus {
+        case .authorized: micStatus = "yes"
+        case .notDetermined: micStatus = "not requested yet"
+        case .denied: micStatus = "DENIED"
+        case .restricted: micStatus = "restricted"
+        @unknown default: micStatus = "unknown"
+        }
+        print("  microphone:           \(micStatus)")
+        print("  displays:             \(CGGetActiveDisplayList(8, nil, nil) == .success ? "available" : "unknown")")
+        print("  main display:         \(Int(CGDisplayBounds(CGMainDisplayID()).width))x\(Int(CGDisplayBounds(CGMainDisplayID()).height)) pt")
+
+        if ScreenCaptureService.isPreflightAuthorized {
+            do {
+                let frame = try await ScreenCaptureService().capturePrimaryDisplay(
+                    maxWidth: config.imageMaxWidth,
+                    quality: config.jpegQuality
+                )
+                print("  capture smoke test:   ok (\(frame.imageWidth)x\(frame.imageHeight), \(frame.data.count) bytes JPEG)")
+            } catch {
+                print("  capture smoke test:   FAILED — \(error.localizedDescription)")
+            }
+        }
+
+        if online {
+            guard !config.apiKey.isEmpty else {
+                throw SkydiveError.message("OPENAI_API_KEY is not configured")
+            }
+            let client = OpenAIClient(config: config)
+            let ids = try await client.listModelIDs()
+            let hasModel = ids.contains(config.model)
+            print("  online API check:     ok (\(ids.count) models; \(config.model) \(hasModel ? "available" : "NOT LISTED"))")
+        }
+        return 0
+    }
+
+    // MARK: - Capture
+
+    private static func runCapture(arguments: [String], index: Int) async throws -> Int32 {
+        guard index + 1 < arguments.count else {
+            throw SkydiveError.message("--capture needs an output path")
+        }
+        let path = arguments[index + 1]
+        let config = try Config.load(requireKey: false)
+        let frame = try await ScreenCaptureService().capturePrimaryDisplay(
+            maxWidth: config.imageMaxWidth,
+            quality: config.jpegQuality
+        )
+        let url = URL(fileURLWithPath: path)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try ScreenCaptureService.saveJPEG(frame, to: url)
+        print("saved \(url.path) \(frame.imageWidth)x\(frame.imageHeight) \(frame.data.count) bytes mapping=\(frame.mapping)")
+        return 0
+    }
+
+    // MARK: - Transcribe
+
+    private static func runTranscribe(arguments: [String], index: Int) async throws -> Int32 {
+        guard index + 1 < arguments.count else {
+            throw SkydiveError.message("--transcribe needs a WAV path")
+        }
+        let config = try Config.load()
+        let data = try Data(contentsOf: URL(fileURLWithPath: arguments[index + 1]))
+        let client = OpenAIClient(config: config)
+        let text = try await client.transcribe(wavData: data)
+        print(text)
+        return 0
+    }
+
+    // MARK: - Raw action runner (developer / verification utility)
+
+    private static func runRawActions(arguments: [String], index: Int) async throws -> Int32 {
+        guard index + 1 < arguments.count else {
+            throw SkydiveError.message("--exec-actions needs a JSON array or a path to a JSON file")
+        }
+        let raw = arguments[index + 1]
+        let data: Data
+        if FileManager.default.fileExists(atPath: raw) {
+            data = try Data(contentsOf: URL(fileURLWithPath: raw))
+        } else {
+            data = Data(raw.utf8)
+        }
+        guard let actions = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+            throw SkydiveError.message("--exec-actions expects a JSON array of action objects")
+        }
+        let config = try Config.load(requireKey: false)
+        guard ScreenCaptureService.isPreflightAuthorized else {
+            throw SkydiveError.message("Screen Recording permission is missing for this process.")
+        }
+        let frame = try await ScreenCaptureService().capturePrimaryDisplay(
+            maxWidth: config.imageMaxWidth,
+            quality: config.jpegQuality
+        )
+        print("mapping image=\(frame.imageWidth)x\(frame.imageHeight) display=\(frame.displayFrame)")
+        let speed = ActionSpeed(rawValue: value(after: "--speed", in: arguments) ?? "") ?? config.actionSpeed
+        let executor = ActionExecutor()
+        let token = CancellationToken()
+        defer { executor.releaseAll() }
+        try executor.execute(actions: actions, mapping: frame.mapping, speed: speed, token: token) { line in
+            print(line)
+        }
+        return 0
+    }
+
+    // MARK: - Mock E2E
+
+    static func runMockE2E(arguments: [String]) async throws -> Int32 {
+        let config = try Config.load()
+        let fixtureDir = ["Tests/Fixtures", "fixtures", "analysis/fixtures"]
+            .map { URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent($0) }
+            .first { FileManager.default.fileExists(atPath: $0.appendingPathComponent("mock-closed.jpg").path) }
+        guard let fixtureDir else {
+            throw SkydiveError.message("mock fixtures not found (expected Tests/Fixtures/mock-closed.jpg and mock-open.jpg)")
+        }
+        let driver = try MockDesktopDriver(
+            closedPath: fixtureDir.appendingPathComponent("mock-closed.jpg").path,
+            openPath: fixtureDir.appendingPathComponent("mock-open.jpg").path
+        )
+        let client = OpenAIClient(config: config)
+        let runner = AgentRunner(client: client, config: config, maxSteps: 8)
+        let token = CancellationToken()
+        var callbacks = AgentCallbacks()
+        callbacks.onStatus = { status in print("status: \(status.text)") }
+        callbacks.onAction = { line in print("  action: \(line)") }
+        callbacks.onMessage = { text in print("message: \(text)") }
+        callbacks.onUsage = { input, output in print("usage: in=\(input) out=\(output)") }
+        callbacks.confirmSafety = { _ in false }
+        let result = try await runner.run(
+            instruction: "Open 'Show pickup details' and report the locker and pickup code. Use computer actions. Do not ask for confirmation.",
+            context: [],
+            driver: driver,
+            token: token,
+            callbacks: callbacks
+        )
+        print("--- result ---")
+        print("requests=\(result.requests) actions=\(result.actionsExecuted) opened=\(driver.isOpen)")
+        print("final=\(result.finalText)")
+        guard driver.isOpen else {
+            throw SkydiveError.message("mock desktop was never opened by the model's actions")
+        }
+        guard result.finalText.contains("6249") else {
+            throw SkydiveError.message("final answer did not include the pickup code 6249")
+        }
+        print("MOCK E2E PASS")
+        return 0
+    }
+
+    static func runTask(arguments: [String], index: Int) async throws -> Int32 {
+        guard index + 1 < arguments.count, !arguments[index + 1].hasPrefix("--") else {
+            throw SkydiveError.message("--task needs an instruction string")
+        }
+        let instruction = arguments[index + 1]
+        let config = try Config.load()
+        guard ScreenCaptureService.isPreflightAuthorized else {
+            throw SkydiveError.message("Screen Recording permission is missing for this process.")
+        }
+        guard ActionExecutor.isAccessibilityTrusted else {
+            throw SkydiveError.message("Accessibility permission is missing for this process.")
+        }
+        let maxSteps = Int(value(after: "--max-steps", in: arguments) ?? "") ?? config.maxSteps
+        let speed = ActionSpeed(rawValue: value(after: "--speed", in: arguments) ?? "") ?? config.actionSpeed
+        let saveFramesDirectory: URL? = value(after: "--save-frames", in: arguments).map {
+            URL(fileURLWithPath: $0, relativeTo: URL(fileURLWithPath: FileManager.default.currentDirectoryPath)).standardizedFileURL
+        }
+
+        let executor = ActionExecutor()
+        let capture = ScreenCaptureService()
+        let driver = RealDesktopDriver(
+            captureService: capture,
+            executor: executor,
+            overlay: nil,
+            imageMaxWidth: config.imageMaxWidth,
+            jpegQuality: config.jpegQuality,
+            speed: speed,
+            saveFramesDirectory: saveFramesDirectory
+        )
+        let client = OpenAIClient(config: config)
+        let runner = AgentRunner(client: client, config: config, maxSteps: maxSteps)
+        let token = CancellationToken()
+
+        signal(SIGINT, SIG_IGN)
+        let signalSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global())
+        signalSource.setEventHandler {
+            token.cancel()
+            executor.releaseAll()
+        }
+        signalSource.resume()
+        defer {
+            signalSource.cancel()
+            executor.releaseAll()
+        }
+
+        var callbacks = AgentCallbacks()
+        callbacks.onStatus = { status in print("status: \(status.text)") }
+        callbacks.onAction = { line in print("  \(line)") }
+        callbacks.onMessage = { text in print("message: \(text)") }
+        callbacks.onUsage = { input, output in print("usage: in=\(input) out=\(output)") }
+        callbacks.confirmSafety = { messages in
+            print("SAFETY CHECK: \(messages.joined(separator: " | "))")
+            if ProcessInfo.processInfo.environment["SKYDIVE_AUTO_CONFIRM"] == "1" { return true }
+            guard isatty(STDIN_FILENO) != 0 else {
+                print("Non-interactive stdin: declining safety check. Set SKYDIVE_AUTO_CONFIRM=1 to accept.")
+                return false
+            }
+            print("Continue? [y/N] ", terminator: "")
+            let answer = readLine()?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+            return answer == "y" || answer == "yes"
+        }
+        print("task: \(instruction)")
+        print("model: \(config.model)  reasoning: \(config.reasoningEffort)  speed: \(speed.rawValue)  max-steps: \(maxSteps)")
+
+        let result = try await runner.run(
+            instruction: instruction,
+            context: [],
+            driver: driver,
+            token: token,
+            callbacks: callbacks
+        )
+        print("--- result ---")
+        print("requests=\(result.requests) actions=\(result.actionsExecuted) overlay=\(result.overlayCommands) input_tokens=\(result.inputTokens) output_tokens=\(result.outputTokens) stopped=\(result.stopped)")
+        print("final=\(result.finalText)")
+        return (result.stopped || result.finalText.isEmpty) ? 1 : 0
+    }
+
+    // MARK: - Self test
+
+    static func runSelfTest() throws -> Int32 {
+        var passed = 0
+        func check(_ condition: @autoclosure () -> Bool, _ name: String) throws {
+            guard condition() else { throw SkydiveError.message("selftest failed: \(name)") }
+            passed += 1
+            print("  ok  \(name)")
+        }
+
+        // .env parsing
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent("skydive-env-\(UUID().uuidString)")
+        try "export FOO=bar\n# comment\nQUOTED=\"hello world\"\n".write(to: temp, atomically: true, encoding: .utf8)
+        let parsed = try loadEnvFile(at: temp)
+        try check(parsed["FOO"] == "bar" && parsed["QUOTED"] == "hello world", "env file parser")
+        try? FileManager.default.removeItem(at: temp)
+
+        // Coordinate mapping
+        let mapping = CoordinateMapping(
+            imageWidth: 1200, imageHeight: 800,
+            displayFrame: CGRect(x: 0, y: 0, width: 1920, height: 1280)
+        )
+        let screen = mapping.toScreenPoint(x: 600, y: 400)
+        try check(abs(screen.x - 960) < 0.01 && abs(screen.y - 640) < 0.01, "picture-to-screen coordinate mapping")
+
+        // Keyboard normalization
+        let combo = KeyboardMap.normalize(keys: ["CMD", "SHIFT", "T"])
+        try check(combo?.keyCode == 17 && combo?.flags.contains(.maskCommand) == true && combo?.flags.contains(.maskShift) == true, "keyboard shortcut normalization")
+        try check(KeyboardMap.normalize(keys: ["ENTER"])?.keyCode == 36, "enter key mapping")
+        try check(KeyboardMap.normalize(keys: ["CMD+SPACE"])?.keyCode == 49, "joined shortcut string parsing")
+
+        // Action summaries
+        try check(ActionExecutor.summarize(["type": "click", "x": 10, "y": 20, "button": "left"]).contains("10"),
+                  "action summary")
+
+        // Drawing command parser
+        if case .annotation(let circle) = try DrawingCommandParser.parse("circle 420,310,70 blue width 6 id ring") {
+            try check(circle.kind == .circle && circle.points.count == 2 && abs(circle.points[1].x - 70) < 0.01 && circle.id == "ring", "drawing circle parser")
+        } else {
+            throw SkydiveError.message("selftest failed: drawing circle parser")
+        }
+        if case .annotation(let label) = try DrawingCommandParser.parse(#"label 500,280 style headline emphasized : Click here"#) {
+            try check(label.text == "Click here" && label.emphasized && label.fontSize == 20, "drawing label parser")
+        } else {
+            throw SkydiveError.message("selftest failed: drawing label parser")
+        }
+        if case .clear = try DrawingCommandParser.parse("clear") {
+            passed += 1
+            print("  ok  drawing clear parser")
+        } else {
+            throw SkydiveError.message("selftest failed: drawing clear parser")
+        }
+        if case .remove(let id) = try DrawingCommandParser.parse("remove ring") {
+            try check(id == "ring", "drawing remove parser")
+        } else {
+            throw SkydiveError.message("selftest failed: drawing remove parser")
+        }
+        do {
+            _ = try DrawingCommandParser.parse("circle 1,2,3 orange banana")
+            throw SkydiveError.message("selftest failed: invalid drawing command was accepted")
+        } catch let error as SkydiveError where error.localizedDescription.contains("unexpected drawing argument") {
+            passed += 1
+            print("  ok  invalid drawing command rejected")
+        }
+
+        // Drawing color parser
+        try check(DrawingColor.parse("#3b82f6") != nil && DrawingColor.parse("red") != nil && DrawingColor.parse("nope") == nil, "drawing color parser")
+
+        // PCM WAV helper (used by the microphone pipeline)
+        let wav = PCM16WAV.encode(samples: [0, 0.5, -0.5, 1.0], sampleRate: 16000)
+        try check(wav.count == 44 + 8 && String(data: wav.prefix(4), encoding: .ascii) == "RIFF", "PCM16 WAV encoding")
+
+        // Voice activity detection over synthetic speech-like bursts
+        let detector = VoiceActivityDetector(
+            sampleRate: 16000,
+            threshold: 0.01,
+            silenceDuration: 0.25,
+            minSpeechDuration: 0.1,
+            maxSegmentDuration: 5.0
+        )
+        var detected: Data?
+        let frameCount = 1600 // 0.1 s at 16 kHz
+        for index in 0..<12 {
+            let timestamp = Double(index) * 0.1
+            let samples: [Float]
+            if index >= 2 && index <= 5 {
+                samples = (0..<frameCount).map { Float(sin(Double($0) * 0.12)) * 0.2 }
+            } else {
+                samples = [Float](repeating: 0, count: frameCount)
+            }
+            if let segment = detector.process(samples: samples, timestamp: timestamp) {
+                detected = segment
+            }
+        }
+        try check(detected != nil && (detected?.count ?? 0) > 44, "voice activity detector emits a WAV segment")
+
+        print("SELFTEST PASS (\(passed) checks)")
+        return 0
+    }
+}
