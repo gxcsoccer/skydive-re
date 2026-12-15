@@ -428,8 +428,22 @@ final class OverlayController {
 
     func updateMapping(_ newMapping: CoordinateMapping) {
         mapping = newMapping
+        // The overlay window must live on the display the mapping refers to;
+        // otherwise annotations and the model cursor stay behind on the main
+        // display while the agent works on a secondary one.
+        if let window, let screen = Self.screen(forDisplayFrame: newMapping.displayFrame),
+           window.frame != screen.frame {
+            window.setFrame(screen.frame, display: true)
+        }
         overlayView?.mapping = newMapping
         overlayView?.needsDisplay = true
+    }
+
+    private static func screen(forDisplayFrame frame: CGRect) -> NSScreen? {
+        NSScreen.screens.first { screen in
+            guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return false }
+            return CGDisplayBounds(CGDirectDisplayID(number.uint32Value)) == frame
+        }
     }
 
     func showCursor(at screenPoint: CGPoint) {

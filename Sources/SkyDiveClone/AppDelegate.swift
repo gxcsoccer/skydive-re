@@ -355,7 +355,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let alert = NSAlert()
         alert.messageText = "Give Skydive Clone permission to see and control your Mac"
         alert.informativeText = """
-        Screen Recording lets the agent see the primary display.
+        Screen Recording lets the agent see your displays (all of them when SKYDIVE_MULTI_DISPLAY is on, which is the default).
         Accessibility lets it move the pointer, click, scroll, type, and detect your double-Escape stop gesture.
         Microphone is only needed if you want to talk to the agent.
 

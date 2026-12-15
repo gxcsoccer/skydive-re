@@ -20,6 +20,12 @@ final class RealDesktopDriver: DesktopDriver {
     /// Display the mouse was last seen on; a peeked display stays large
     /// until the mouse actually crosses to another display.
     private var lastMouseDisplayID: CGDirectDisplayID?
+    /// When false, only the main display is captured (privacy scope limit).
+    let multiDisplayEnabled: Bool
+    /// Fired once, the first time a composite (multi-display) frame is used,
+    /// so the UI can tell the user the capture scope widened.
+    var onMultiDisplayActivated: (() -> Void)?
+    private var multiDisplayNoticeSent = false
 
     init(
         captureService: ScreenCaptureService,
@@ -28,7 +34,8 @@ final class RealDesktopDriver: DesktopDriver {
         imageMaxWidth: Int,
         jpegQuality: Double,
         speed: ActionSpeed,
-        saveFramesDirectory: URL? = nil
+        saveFramesDirectory: URL? = nil,
+        multiDisplayEnabled: Bool = true
     ) {
         self.captureService = captureService
         self.executor = executor
@@ -37,6 +44,7 @@ final class RealDesktopDriver: DesktopDriver {
         self.jpegQuality = jpegQuality
         self.speed = speed
         self.saveFramesDirectory = saveFramesDirectory
+        self.multiDisplayEnabled = multiDisplayEnabled
         if let saveFramesDirectory {
             try? FileManager.default.createDirectory(at: saveFramesDirectory, withIntermediateDirectories: true)
         }
@@ -54,13 +62,17 @@ final class RealDesktopDriver: DesktopDriver {
         // attached. The count comes from CGGetActiveDisplayList (cheap), not
         // from a throwaway full capture every 60 s.
         let multiFrames: [CapturedFrame]
-        if Self.activeDisplayCount() > 1 {
+        if multiDisplayEnabled, Self.activeDisplayCount() > 1 {
             multiFrames = (try? await captureService.captureAllDisplays(maxWidth: imageMaxWidth, quality: jpegQuality)) ?? []
         } else {
             multiFrames = []
         }
         var frame: CapturedFrame
         if multiFrames.count > 1, let composite = Self.makeComposite(frames: multiFrames, activeDisplayID: activeDisplayID, lastMouseDisplayID: &lastMouseDisplayID) {
+            if !multiDisplayNoticeSent {
+                multiDisplayNoticeSent = true
+                onMultiDisplayActivated?()
+            }
             frame = composite
             lastLayout = composite.compositeLayout
             activeDisplayID = composite.compositeLayout?.activeDisplayID
@@ -299,15 +311,55 @@ final class RealDesktopDriver: DesktopDriver {
                 case .outside:
                     continue
                 }
-            } else if type == "drag", let path = action["path"] as? [Any], let first = path.first as? [Any], first.count >= 2,
-                      let fx = number(first[0]), let fy = number(first[1]) {
-                switch layout.hitTest(x: CGFloat(fx), y: CGFloat(fy)) {
+            } else if type == "drag", let rawPath = action["path"] as? [Any], !rawPath.isEmpty {
+                // Normalize both point formats ([x, y] and {"x":..,"y":..});
+                // the object format previously fell through untranslated.
+                var points: [(x: Double, y: Double, rewrite: (CGPoint) -> Any)] = []
+                var malformed = false
+                for item in rawPath {
+                    if let pair = item as? [Any], pair.count >= 2, let px = number(pair[0]), let py = number(pair[1]) {
+                        points.append((px, py, { point in [Double(point.x), Double(point.y)] as Any }))
+                    } else if let dict = item as? [String: Any], let px = number(dict["x"]), let py = number(dict["y"]) {
+                        points.append((px, py, { point in
+                            var copy = dict
+                            copy["x"] = Double(point.x)
+                            copy["y"] = Double(point.y)
+                            return copy as Any
+                        }))
+                    } else {
+                        malformed = true
+                        break
+                    }
+                }
+                if malformed || points.isEmpty {
+                    output.append(action)
+                    continue
+                }
+                switch layout.hitTest(x: CGFloat(points[0].x), y: CGFloat(points[0].y)) {
                 case .thumbnail(let index):
                     return (output, layout.displays.indices.contains(index) ? layout.displays[index].displayID : nil)
-                case .active:
-                    output.append(action) // path mapping handled by executor's active mapping via screen conversion below
                 case .outside:
                     continue
+                case .active:
+                    // Every point must stay inside the large view; a path
+                    // crossing the thumbnail strip would otherwise run
+                    // against the real desktop with composite coordinates.
+                    var translatedPath: [Any] = []
+                    var staysActive = true
+                    for point in points {
+                        switch layout.hitTest(x: CGFloat(point.x), y: CGFloat(point.y)) {
+                        case .active(let imagePoint):
+                            translatedPath.append(point.rewrite(imagePoint))
+                        default:
+                            staysActive = false
+                        }
+                        if !staysActive { break }
+                    }
+                    if staysActive {
+                        var copy = action
+                        copy["path"] = translatedPath
+                        output.append(copy)
+                    }
                 }
             } else {
                 output.append(action)

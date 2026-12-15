@@ -81,6 +81,7 @@ swift build -c release
 | `SKYDIVE_TRANSCRIBE_MODEL` | `gpt-4o-transcribe` | 语音转写模型（分段模式与 Realtime 内嵌转写共用） |
 | `SKYDIVE_VOICE_MODE` | `realtime` | `realtime` 流式转写（失败自动回退）；`segment` 本地 VAD 分段转写 |
 | `SKYDIVE_REALTIME_MODEL` | `gpt-realtime-mini` | Realtime WebSocket 模型（主模型不可用于 Realtime） |
+| `SKYDIVE_MULTI_DISPLAY` | `1` | `1` 时截图包含全部连接的显示器（首次使用会在界面上提示）；`0` 只捕获主屏 |
 | `SKYDIVE_SPEAK` | `1` | 麦克风开启时是否朗读最终答复 |
 | `SKYDIVE_STREAM_CAPTURE` | `1` | `0` 时关闭 SCStream 持续捕获、回退一次性截图（A/B 对比用） |
 | `HTTPS_PROXY` / `SKYDIVE_PROXY` | 系统代理 | 显式代理覆盖；URLSession 默认会读取 macOS 系统代理 |

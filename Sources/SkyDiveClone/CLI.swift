@@ -170,7 +170,7 @@ enum CLI {
     /// Used to A/B capture implementations (one-shot vs streaming) fairly,
     /// since a fresh process per capture hides warm-up effects.
     private static func runBenchCapture(arguments: [String], index: Int) async throws -> Int32 {
-        let count = (index + 1 < arguments.count ? Int(arguments[index + 1]) : nil) ?? 10
+        let count = max(1, (index + 1 < arguments.count ? Int(arguments[index + 1]) : nil) ?? 10)
         let config = try Config.load(requireKey: false)
         let service = ScreenCaptureService()
         var times: [Double] = []
@@ -444,6 +444,26 @@ enum CLI {
         if case .thumbnail(let index) = layout.hitTest(x: 800, y: 990) {
             try check(index == 1, "composite thumbnail hit selects display")
         } else { throw SkydiveError.message("selftest failed: composite thumbnail hit") }
+
+        // Multi-display drag translation: object-format points inside the
+        // large view are remapped to real-display image coordinates; a path
+        // starting on or crossing the thumbnail strip must never execute
+        // against the real desktop with composite coordinates.
+        let dictDrag: [[String: Any]] = [["type": "drag", "path": [["x": 720, "y": 465], ["x": 730, "y": 470]]]]
+        let translatedDict = RealDesktopDriver.translate(dictDrag, layout: layout)
+        if let path = translatedDict.actions.first?["path"] as? [[String: Any]], path.count == 2,
+           let px = path[0]["x"] as? Double, let py = path[0]["y"] as? Double {
+            // Active display image is 1440x931 while the composite active
+            // rect is the same size, so points pass through unchanged here.
+            try check(abs(px - 720) < 0.5 && abs(py - 465) < 0.5 && translatedDict.peekedDisplayID == nil, "dict drag inside active view is translated")
+        } else { throw SkydiveError.message("selftest failed: dict drag translation") }
+        let stripDrag: [[String: Any]] = [["type": "drag", "path": [["x": 100, "y": 100], ["x": 100, "y": 1000]]]]
+        try check(RealDesktopDriver.translate(stripDrag, layout: layout).actions.isEmpty, "dict drag crossing thumbnail strip is dropped")
+        let thumbDrag: [[String: Any]] = [["type": "drag", "path": [["x": 800, "y": 990], ["x": 810, "y": 995]]]]
+        let peeked = RealDesktopDriver.translate(thumbDrag, layout: layout)
+        try check(peeked.actions.isEmpty && peeked.peekedDisplayID == 2, "dict drag starting on thumbnail peeks instead of dragging")
+        let arrayDrag: [[String: Any]] = [["type": "drag", "path": [[720, 465], [730, 470]]]]
+        try check(RealDesktopDriver.translate(arrayDrag, layout: layout).actions.count == 1, "array drag inside active view still passes")
 
         // Composite builder over synthetic frames (multi-display path)
         func syntheticFrame(id: CGDirectDisplayID, frame: CGRect, red: CGFloat) -> CapturedFrame? {
