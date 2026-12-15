@@ -52,6 +52,9 @@ final class VoiceActivityDetector {
     private var segment: [Float] = []
     private var speechStartedAt: Double = 0
     private var lastSpeechAt: Double = 0
+    /// Speech span (caller's timestamp clock) of the most recently finished
+    /// segment: the utterance's identity, independent of its transcript.
+    private(set) var lastFinishedSpeechInterval: (startedAt: Double, endedAt: Double)?
 
     init(
         sampleRate: Double,
@@ -99,6 +102,7 @@ final class VoiceActivityDetector {
         let silence = timestamp - lastSpeechAt
         if (silence >= silenceDuration && duration >= minSpeechDuration) || duration >= maxSegmentDuration {
             let finished = segment
+            lastFinishedSpeechInterval = (startedAt: speechStartedAt, endedAt: lastSpeechAt)
             reset()
             return PCM16WAV.encode(samples: finished, sampleRate: Int(sampleRate))
         }
@@ -127,7 +131,9 @@ final class VoiceInputService {
     private var sampleRate: Double = 48000
     private var hasTap = false
 
-    var onSegment: ((Data) -> Void)?
+    /// (wav, speechStart, speechEnd) — the speech interval is the
+    /// utterance's identity for cross-pipeline arbitration.
+    var onSegment: ((Data, Date, Date) -> Void)?
     /// A copy of each raw microphone buffer (for streaming consumers such as
     /// the Realtime transcription socket, which format-converts it). Fires on
     /// the tap thread; the copy stays valid after the callback returns.
@@ -267,7 +273,13 @@ final class VoiceInputService {
                 DispatchQueue.main.async { levelCallback(min(1, level * 12)) }
             }
             if let wav {
-                DispatchQueue.main.async { self.onSegment?(wav) }
+                // Convert the VAD's uptime-clock speech span to wall time.
+                let interval = self.detector?.lastFinishedSpeechInterval
+                let uptimeNow = ProcessInfo.processInfo.systemUptime
+                let deliveredAt = Date()
+                let speechEnd = interval.map { deliveredAt.addingTimeInterval(-(uptimeNow - $0.endedAt)) } ?? deliveredAt
+                let speechStart = interval.map { deliveredAt.addingTimeInterval(-(uptimeNow - $0.startedAt)) } ?? deliveredAt
+                DispatchQueue.main.async { self.onSegment?(wav, speechStart, speechEnd) }
             }
         }
     }

@@ -5,11 +5,11 @@ import AVFoundation
 enum RealtimeEvent: Equatable {
     case sessionCreated
     case sessionReady
-    case speechStarted
-    case speechStopped
-    case transcriptionDelta(String)
-    case transcriptionCompleted(String)
-    case transcriptionFailed(String)
+    case speechStarted(itemID: String?)
+    case speechStopped(itemID: String?)
+    case transcriptionDelta(String, itemID: String?)
+    case transcriptionCompleted(transcript: String, itemID: String?)
+    case transcriptionFailed(String, itemID: String?)
     case error(String)
     case other(String)
 }
@@ -92,22 +92,25 @@ enum RealtimeAudio {
               let type = object["type"] as? String else {
             return .other("unparsable")
         }
+        // Every utterance-scoped event carries the conversation item's id;
+        // it is the utterance's identity across start/stop/transcription.
+        let itemID = object["item_id"] as? String
         switch type {
         case "session.created":
             return .sessionCreated
         case "session.updated":
             return .sessionReady
         case "input_audio_buffer.speech_started":
-            return .speechStarted
+            return .speechStarted(itemID: itemID)
         case "input_audio_buffer.speech_stopped":
-            return .speechStopped
+            return .speechStopped(itemID: itemID)
         case "conversation.item.input_audio_transcription.delta":
-            return .transcriptionDelta(object["delta"] as? String ?? "")
+            return .transcriptionDelta(object["delta"] as? String ?? "", itemID: itemID)
         case "conversation.item.input_audio_transcription.completed":
-            return .transcriptionCompleted(object["transcript"] as? String ?? "")
+            return .transcriptionCompleted(transcript: object["transcript"] as? String ?? "", itemID: itemID)
         case "conversation.item.input_audio_transcription.failed":
             let message = (object["error"] as? [String: Any])?["message"] as? String
-            return .transcriptionFailed(message ?? "transcription failed")
+            return .transcriptionFailed(message ?? "transcription failed", itemID: itemID)
         case "error":
             let message = (object["error"] as? [String: Any])?["message"] as? String
             return .error(message ?? "unknown realtime error")
@@ -194,16 +197,21 @@ struct PCMFrameBatcher {
 /// caller can fall back to segment transcription.
 final class RealtimeVoiceService {
     var onReady: (() -> Void)?
-    var onSpeechStarted: (() -> Void)?
-    var onPartial: ((String) -> Void)?
-    var onFinal: ((String) -> Void)?
-    var onTranscriptionFailed: ((String) -> Void)?
+    var onSpeechStarted: ((String?) -> Void)?
+    var onPartial: ((String, String?) -> Void)?
+    /// (transcript, itemID, speechStart, speechEnd) — the item id and the
+    /// speech interval give the utterance a stable identity, independent
+    /// of what text the transcription produced.
+    var onFinal: ((String, String?, Date, Date) -> Void)?
+    var onTranscriptionFailed: ((String, String?) -> Void)?
     var onFailure: ((String) -> Void)?
 
     private var task: URLSessionWebSocketTask?
     private var session: URLSession?
     private let queue = DispatchQueue(label: "com.skydiveclone.realtime-voice")
     private var partialText = ""
+    /// Speech interval per conversation item, keyed by item_id.
+    private var utteranceIntervals: [String: (startedAt: Date, endedAt: Date)] = [:]
     private var ready = false
     private var failed = false
     private var closingIntentionally = false
@@ -455,29 +463,47 @@ final class RealtimeVoiceService {
             ready = true
             flushLocked()
             notify { self.onReady?() }
-        case .transcriptionFailed(let message):
+        case .transcriptionFailed(let message, let itemID):
             // One bad utterance must not kill the stream (that is what
             // onFailure is for), but the dangling partial has to go.
             partialText = ""
-            notify { self.onTranscriptionFailed?(message) }
-        case .speechStarted:
+            if let itemID { utteranceIntervals[itemID] = nil }
+            notify { self.onTranscriptionFailed?(message, itemID) }
+        case .speechStarted(let itemID):
             // A new utterance begins: never let a previous, never-completed
             // partial bleed into this one's live text.
             partialText = ""
-            notify { self.onSpeechStarted?() }
-        case .transcriptionDelta(let delta):
+            if let itemID {
+                utteranceIntervals[itemID] = (startedAt: Date(), endedAt: Date())
+                if utteranceIntervals.count > 32 {
+                    utteranceIntervals = utteranceIntervals
+                        .sorted { $0.value.startedAt > $1.value.startedAt }
+                        .prefix(32)
+                        .reduce(into: [:]) { $0[$1.key] = $1.value }
+                }
+            }
+            notify { self.onSpeechStarted?(itemID) }
+        case .speechStopped(let itemID):
+            if let itemID, var interval = utteranceIntervals[itemID] {
+                interval.endedAt = Date()
+                utteranceIntervals[itemID] = interval
+            }
+        case .transcriptionDelta(let delta, let itemID):
             partialText += delta
             let snapshot = partialText
-            notify { self.onPartial?(snapshot) }
-        case .transcriptionCompleted(let transcript):
+            notify { self.onPartial?(snapshot, itemID) }
+        case .transcriptionCompleted(let transcript, let itemID):
             partialText = ""
             let trimmed = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {
-                notify { self.onFinal?(trimmed) }
+                let interval = itemID.flatMap { utteranceIntervals.removeValue(forKey: $0) }
+                let start = interval?.startedAt ?? Date()
+                let end = max(interval?.endedAt ?? Date(), start)
+                notify { self.onFinal?(trimmed, itemID, start, end) }
             }
         case .error(let message):
             failLocked(message)
-        case .speechStopped, .other:
+        case .other:
             break
         }
     }
@@ -486,6 +512,7 @@ final class RealtimeVoiceService {
         guard !failed else { return }
         failed = true
         ready = false
+        utteranceIntervals.removeAll()
         closingIntentionally = true
         task?.cancel(with: .abnormalClosure, reason: nil)
         task = nil
