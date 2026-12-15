@@ -14,7 +14,8 @@ enum AgentTools {
     - Use the `type` action for literal text and `keypress` for shortcuts such as ["CMD","C"] or single keys such as ["ENTER"]. For mouse actions use the coordinates shown in the latest screenshot.
     - Be concise in your final message. The user is watching the screen, so do not narrate every micro-step; summarize what you did or what they should do next.
     - If a computer_call includes pending safety checks, execution will pause for the user's confirmation. Respect the outcome.
-    - Do not ask the user unnecessary questions. Choose sensible defaults and complete the task. If you need a different app, use Spotlight (CMD+SPACE), search for it, and press Enter.
+    - Do not ask the user unnecessary questions. Choose sensible defaults and complete the task.
+    - To open or switch to an app, call `skydive_open_app` with its name instead of using Spotlight — it is faster and more reliable. App names on disk are often in English even when the user uses a localized name (for example the user may say 网易云音乐 while the app is `NeteaseMusic`); if one name fails, try the other language's name before falling back to Spotlight.
     """
 
     static let tools: [[String: Any]] = [
@@ -46,6 +47,22 @@ enum AgentTools {
                     ]
                 ],
                 "required": ["commands"],
+                "additionalProperties": false
+            ]
+        ],
+        [
+            "type": "function",
+            "name": "skydive_open_app",
+            "description": "Launch or bring to front a macOS app by name (for example \"NeteaseMusic\", \"网易云音乐\", \"Safari\", \"Notes\"). Searches /Applications, /System/Applications and ~/Applications, matching English and localized bundle names. Prefer this over Spotlight when you need to open or switch apps. After it succeeds, your next screenshot shows the app; continue the task from there.",
+            "parameters": [
+                "type": "object",
+                "properties": [
+                    "name": [
+                        "type": "string",
+                        "description": "The app name as shown on disk or in the Dock, in English or the user's language."
+                    ]
+                ],
+                "required": ["name"],
                 "additionalProperties": false
             ]
         ]

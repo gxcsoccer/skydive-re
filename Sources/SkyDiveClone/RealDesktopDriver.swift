@@ -1,5 +1,6 @@
 import Foundation
 import CoreGraphics
+import AppKit
 
 final class RealDesktopDriver: DesktopDriver {
     let captureService: ScreenCaptureService
@@ -104,6 +105,55 @@ final class RealDesktopDriver: DesktopDriver {
             }
         }
         return (applied, errors)
+    }
+
+    /// Launches/activates an app by name. Matching accepts the on-disk file
+    /// name plus the bundle's display/localized names, so a localized user
+    /// request ("网易云音乐") finds `NeteaseMusic.app` without Spotlight.
+    func openApp(name: String) async -> (ok: Bool, message: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return (false, "empty app name") }
+        guard let appURL = Self.findApplication(named: trimmed) else {
+            return (false, "no app matching '\(trimmed)' found in /Applications, /System/Applications or ~/Applications")
+        }
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = true
+        do {
+            let app = try await NSWorkspace.shared.openApplication(at: appURL, configuration: configuration)
+            return (true, "opened \(app.localizedName ?? appURL.deletingPathExtension().lastPathComponent)")
+        } catch {
+            return (false, "failed to open \(appURL.lastPathComponent): \(error.localizedDescription)")
+        }
+    }
+
+    static func findApplication(named name: String) -> URL? {
+        let fm = FileManager.default
+        let searchDirs = [
+            "/Applications",
+            "/System/Applications",
+            fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications").path
+        ]
+        let target = name.lowercased()
+        var firstCandidate: URL?
+        for dir in searchDirs {
+            guard let entries = try? fm.contentsOfDirectory(atPath: dir) else { continue }
+            for entry in entries where entry.lowercased().hasSuffix(".app") {
+                let url = URL(fileURLWithPath: dir).appendingPathComponent(entry)
+                let stem = (entry as NSString).deletingPathExtension
+                if stem.lowercased() == target { return url }
+                if firstCandidate == nil {
+                    let bundle = Bundle(url: url)
+                    let displayNames = [
+                        bundle?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String,
+                        bundle?.object(forInfoDictionaryKey: "CFBundleName") as? String,
+                        bundle?.localizedInfoDictionary?["CFBundleDisplayName"] as? String,
+                        bundle?.localizedInfoDictionary?["CFBundleName"] as? String
+                    ].compactMap { $0?.lowercased() }
+                    if displayNames.contains(target) { firstCandidate = url }
+                }
+            }
+        }
+        return firstCandidate
     }
 
     func releaseAllInputs() {

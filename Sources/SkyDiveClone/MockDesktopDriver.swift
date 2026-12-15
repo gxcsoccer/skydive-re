@@ -41,6 +41,10 @@ final class MockDesktopDriver: DesktopDriver {
         }
     }
 
+    func openApp(name: String) async -> (ok: Bool, message: String) {
+        (true, "opened \(name) (mock)")
+    }
+
     func applyOverlay(commands: [String]) async -> (applied: Int, errors: [String]) {
         overlayCommands.append(commands)
         return (commands.count, [])

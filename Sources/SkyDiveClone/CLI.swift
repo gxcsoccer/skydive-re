@@ -422,6 +422,10 @@ enum CLI {
             print("  ok  invalid drawing command rejected")
         }
 
+        // App lookup used by skydive_open_app
+        try check(RealDesktopDriver.findApplication(named: "Calculator") != nil, "app lookup finds Calculator")
+        try check(AgentTools.tools.contains { ($0["name"] as? String) == "skydive_open_app" }, "open_app tool is registered")
+
         // Synthetic-event marker (takeover monitor must never eat its own input)
         if let probe = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: CGPoint(x: 1, y: 2), mouseButton: .left) {
             let unmarked = ActionExecutor.isSynthetic(probe)

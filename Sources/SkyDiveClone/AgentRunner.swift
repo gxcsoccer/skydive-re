@@ -10,6 +10,7 @@ protocol DesktopDriver {
         trace: @escaping (String) -> Void
     ) async throws
     func applyOverlay(commands: [String]) async -> (applied: Int, errors: [String])
+    func openApp(name: String) async -> (ok: Bool, message: String)
 }
 
 struct AgentCallbacks {
@@ -209,7 +210,19 @@ final class AgentRunner {
                     let name = item["name"] as? String ?? ""
                     let argumentsString = item["arguments"] as? String ?? "{}"
                     var outputString = ""
-                    if name == "skydive_overlay" {
+                    var openedAppName: String?
+                    if name == "skydive_open_app" {
+                        let parsed = (try? JSONSerialization.jsonObject(with: Data(argumentsString.utf8))) as? [String: Any]
+                        let appName = (parsed?["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                        callbacks.onStatus(.acting("Opening \(appName)…"))
+                        let result = await driver.openApp(name: appName)
+                        outputString = compactJSONString(["ok": result.ok, "message": result.message])
+                        callbacks.onAction("open_app: \(appName) -> \(result.message)")
+                        if result.ok { openedAppName = appName }
+                        // Give the app a moment to come to the front before
+                        // the follow-up screenshot below is taken.
+                        await sleepMilliseconds(600)
+                    } else if name == "skydive_overlay" {
                         let parsed = (try? JSONSerialization.jsonObject(with: Data(argumentsString.utf8))) as? [String: Any]
                         let commands = parsed?["commands"] as? [String] ?? []
                         callbacks.onStatus(.acting("Annotating the screen…"))
@@ -230,6 +243,23 @@ final class AgentRunner {
                         "call_id": callID,
                         "output": outputString
                     ])
+                    // A function result alone leaves the model looking at a
+                    // stale screenshot; attach the post-open screen so it can
+                    // continue in the app immediately.
+                    if let openedAppName {
+                        if let fresh = try? await driver.captureFrame() {
+                            lastFrame = fresh
+                            frame = fresh
+                            callbacks.onFrame?(fresh)
+                            history.append([
+                                "role": "user",
+                                "content": [
+                                    ["type": "input_text", "text": "Screenshot after opening \(openedAppName). Continue the task in this app."],
+                                    ["type": "input_image", "image_url": fresh.dataURL, "detail": "original"]
+                                ]
+                            ])
+                        }
+                    }
                 }
             }
         }
