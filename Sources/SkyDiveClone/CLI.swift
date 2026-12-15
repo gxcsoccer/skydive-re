@@ -185,6 +185,10 @@ enum CLI {
         let avg = times.reduce(0, +) / Double(max(1, times.count))
         let p50 = sorted[sorted.count / 2]
         print(String(format: "bench-capture: n=%d avg=%.1f ms p50=%.1f ms first=%.1f ms", times.count, avg, p50, times.first ?? 0))
+        let stats = service.streamStats()
+        if stats.received > 0 {
+            print("stream: received=\(stats.received) served=\(stats.served) changed=\(stats.changed) (continuous SCStream pipeline)")
+        }
         return 0
     }
 

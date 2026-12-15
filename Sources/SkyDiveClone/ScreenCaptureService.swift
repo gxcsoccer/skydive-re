@@ -52,6 +52,33 @@ final class ScreenCaptureService: NSObject, SCStreamDelegate {
     private var latestStreamImageAt = Date.distantPast
     private var lastStreamCaptureAt = Date.distantPast
     private var idleStopItem: DispatchWorkItem?
+    /// Continuous-capture telemetry: frames received from SCStream, frames
+    /// actually served to callers, and how many carried new pixels.
+    private(set) var streamFramesReceived = 0
+    private(set) var streamFramesServed = 0
+    private(set) var streamFramesChanged = 0
+    private var lastServedFrameHash: Int = 0
+
+    func streamStats() -> (received: Int, served: Int, changed: Int) {
+        streamLock.lock()
+        defer { streamLock.unlock() }
+        return (streamFramesReceived, streamFramesServed, streamFramesChanged)
+    }
+
+    /// Cheap sampled hash of a frame's pixels, for change detection.
+    static func frameHash(_ image: CGImage) -> Int {
+        guard let data = image.dataProvider?.data else { return 0 }
+        let bytes = CFDataGetBytePtr(data)
+        let length = CFDataGetLength(data)
+        guard let bytes, length > 0 else { return 0 }
+        var hash = length
+        var offset = 0
+        while offset < length {
+            hash = hash &* 31 &+ Int(bytes[offset])
+            offset += 8192
+        }
+        return hash
+    }
 
     static var isPreflightAuthorized: Bool {
         CGPreflightScreenCaptureAccess()
@@ -232,6 +259,14 @@ final class ScreenCaptureService: NSObject, SCStreamDelegate {
         guard let image else {
             throw SkydiveError.message("stream produced no fresh frame in time")
         }
+        streamLock.lock()
+        streamFramesServed += 1
+        let hash = Self.frameHash(image)
+        if hash != lastServedFrameHash {
+            streamFramesChanged += 1
+            lastServedFrameHash = hash
+        }
+        streamLock.unlock()
         guard let jpeg = ScreenCaptureService.jpegData(from: image, quality: quality) else {
             throw SkydiveError.message("Could not encode the streamed capture as JPEG.")
         }
@@ -269,6 +304,7 @@ final class ScreenCaptureService: NSObject, SCStreamDelegate {
             self.streamLock.lock()
             self.latestStreamImage = image
             self.latestStreamImageAt = Date()
+            self.streamFramesReceived += 1
             self.streamLock.unlock()
         }
         let newStream = SCStream(filter: context.filter, configuration: config, delegate: self)
