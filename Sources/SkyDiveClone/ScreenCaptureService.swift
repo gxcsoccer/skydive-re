@@ -47,6 +47,9 @@ final class ScreenCaptureService: NSObject, SCStreamDelegate {
     private var stream: SCStream?
     private var streamOutput: CaptureStreamOutput?
     private var streamSize: (width: Int, height: Int)?
+    /// Set when the stream reports a terminal error. A failed stream must
+    /// never serve its last cached frame as if it were current.
+    private var streamFailed = false
     private let streamLock = NSLock()
     private var latestStreamImage: CGImage?
     private var latestStreamImageAt = Date.distantPast
@@ -262,11 +265,23 @@ final class ScreenCaptureService: NSObject, SCStreamDelegate {
             if let fresh { image = fresh; break }
             try await Task.sleep(nanoseconds: 8_000_000)
         }
+        var frameAt = Date.distantPast
         if image == nil {
             // A static screen produces no new stream frames (identical
-            // pixels); serve the latest one instead of waiting 1.5 s and
-            // tearing the stream down.
-            image = streamLock.withLock { latestStreamImage }
+            // pixels); serve the latest one — but only while the stream is
+            // healthy. A failed stream must throw so the caller falls back
+            // to a one-shot capture instead of acting on a stale frame
+            // dressed up with a fresh timestamp.
+            let cached = streamLock.withLock { () -> (image: CGImage?, at: Date, failed: Bool) in
+                (latestStreamImage, latestStreamImageAt, streamFailed)
+            }
+            if cached.failed {
+                throw SkydiveError.message("capture stream failed; falling back to one-shot")
+            }
+            image = cached.image
+            frameAt = cached.at
+        } else {
+            frameAt = streamLock.withLock { latestStreamImageAt }
         }
         guard let image else {
             throw SkydiveError.message("stream produced no frame in time")
@@ -289,13 +304,13 @@ final class ScreenCaptureService: NSObject, SCStreamDelegate {
             imageHeight: image.height,
             displayFrame: context.displayFrame,
             displayID: context.displayID,
-            capturedAt: Date()
+            capturedAt: frameAt
         )
     }
 
     private func ensureStream(context: CachedContext, width: Int, height: Int) async throws {
         let needsRestart = streamLock.withLock {
-            stream == nil || streamSize?.width != width || streamSize?.height != height
+            streamFailed || stream == nil || streamSize?.width != width || streamSize?.height != height
         }
         if !needsRestart { return }
         stopStream()
@@ -350,6 +365,7 @@ final class ScreenCaptureService: NSObject, SCStreamDelegate {
         streamSize = nil
         latestStreamImage = nil
         latestStreamImageAt = .distantPast
+        streamFailed = false
         streamLock.unlock()
         running?.stopCapture { _ in }
     }
@@ -379,6 +395,11 @@ final class ScreenCaptureService: NSObject, SCStreamDelegate {
             self.stream = nil
             streamOutput = nil
             streamSize = nil
+            // Drop the cached frame and mark the failure: it must never be
+            // served later as if it were the current desktop.
+            latestStreamImage = nil
+            latestStreamImageAt = .distantPast
+            streamFailed = true
         }
         streamLock.unlock()
     }

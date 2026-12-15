@@ -39,7 +39,7 @@ final class ActionExecutor: @unchecked Sendable {
     func isLikelySyntheticEvent(now: Date = Date()) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        return injecting || now.timeIntervalSince(lastInjectionAt) < 0.18
+        return injecting || now.timeIntervalSince(lastInjectionAt) < 0.15
     }
 
     static func markSynthetic(_ event: CGEvent) {
@@ -52,16 +52,19 @@ final class ActionExecutor: @unchecked Sendable {
     }
 
     /// Full check for the takeover monitor: true when this event is one of
-    /// ours (marked, or timestamped inside the injection window as a
-    /// fallback for event types whose marker may not survive conversion).
+    /// ours. The marker is authoritative; the timestamp fallback is only a
+    /// narrow forward window (events whose marker may not survive
+    /// conversion). It must stay small and forward-only: a wide or
+    /// backward-looking window swallows real user input for up to a second
+    /// after every agent action — exactly when the user may grab control.
     func isSyntheticEvent(cgEvent: CGEvent?, eventUptime: TimeInterval) -> Bool {
         if Self.isSynthetic(cgEvent) { return true }
         lock.lock()
         defer { lock.unlock() }
         if injecting { return true }
-        return eventUptime <= lastInjectionUptime + 0.5
-            && eventUptime >= lastInjectionUptime - 1.0
-            && lastInjectionUptime > 0
+        return lastInjectionUptime > 0
+            && eventUptime >= lastInjectionUptime
+            && eventUptime <= lastInjectionUptime + 0.15
     }
 
     func execute(
