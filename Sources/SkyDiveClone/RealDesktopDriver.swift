@@ -13,6 +13,11 @@ final class RealDesktopDriver: DesktopDriver {
 
     private let frameLock = NSLock()
     private var frameIndex = 0
+    /// Multi-display state: which display is shown large, and the layout of
+    /// the most recent composite frame (nil in single-display mode).
+    private var activeDisplayID: CGDirectDisplayID?
+    private var lastLayout: CompositeDisplayLayout?
+    private var displayCountCache: (count: Int, at: Date)?
 
     init(
         captureService: ScreenCaptureService,
@@ -43,9 +48,34 @@ final class RealDesktopDriver: DesktopDriver {
 
     func captureFrame() async throws -> CapturedFrame {
         debugLog("driver.captureFrame start")
-        let frame = try await captureService.capturePrimaryDisplay(maxWidth: imageMaxWidth, quality: jpegQuality)
-        debugLog("driver.captureFrame captured \(frame.imageWidth)x\(frame.imageHeight)")
-        let mapping = frame.mapping
+        // Multi-display path: composite of all displays when more than one is
+        // attached (count is cached briefly to keep the single-display path
+        // on the low-latency stream).
+        let multiFrames: [CapturedFrame]
+        if let cache = displayCountCache, Date().timeIntervalSince(cache.at) < 60, cache.count <= 1 {
+            multiFrames = []
+        } else {
+            multiFrames = (try? await captureService.captureAllDisplays(maxWidth: imageMaxWidth, quality: jpegQuality)) ?? []
+            displayCountCache = (multiFrames.count, Date())
+        }
+        var frame: CapturedFrame
+        if multiFrames.count > 1, let composite = Self.makeComposite(frames: multiFrames, activeDisplayID: activeDisplayID) {
+            frame = composite
+            lastLayout = composite.compositeLayout
+            activeDisplayID = composite.compositeLayout?.activeDisplayID
+            debugLog("driver.captureFrame composite \(frame.imageWidth)x\(frame.imageHeight) active=\(activeDisplayID ?? 0)")
+        } else {
+            frame = try await captureService.capturePrimaryDisplay(maxWidth: imageMaxWidth, quality: jpegQuality)
+            lastLayout = nil
+            debugLog("driver.captureFrame captured \(frame.imageWidth)x\(frame.imageHeight)")
+        }
+        let mapping: CoordinateMapping
+        if let layout = frame.compositeLayout, layout.displays.indices.contains(layout.activeIndex) {
+            let info = layout.displays[layout.activeIndex]
+            mapping = CoordinateMapping(imageWidth: CGFloat(info.imageWidth), imageHeight: CGFloat(info.imageHeight), displayFrame: info.displayFrame)
+        } else {
+            mapping = frame.mapping
+        }
         if let overlay {
             debugLog("driver.captureFrame updating overlay mapping")
             await MainActor.run { overlay.updateMapping(mapping) }
@@ -68,14 +98,35 @@ final class RealDesktopDriver: DesktopDriver {
         token: CancellationToken,
         trace: @escaping (String) -> Void
     ) async throws {
+        var effectiveActions = actions
+        var effectiveMapping = mapping
+        if let layout = lastLayout {
+            let translated = Self.translate(actions, layout: layout)
+            if let peeked = translated.peekedDisplayID {
+                activeDisplayID = peeked
+                trace("peek: switching large view to display \(peeked)")
+            }
+            effectiveActions = translated.actions
+            if layout.displays.indices.contains(layout.activeIndex) {
+                let info = layout.displays[layout.activeIndex]
+                effectiveMapping = CoordinateMapping(
+                    imageWidth: CGFloat(info.imageWidth),
+                    imageHeight: CGFloat(info.imageHeight),
+                    displayFrame: info.displayFrame
+                )
+            }
+            if effectiveActions.isEmpty { return }
+        }
         let executor = self.executor
         let speed = self.speed
+        let finalActions = effectiveActions
+        let finalMapping = effectiveMapping
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             DispatchQueue.global(qos: .userInteractive).async {
                 do {
                     try executor.execute(
-                        actions: actions,
-                        mapping: mapping,
+                        actions: finalActions,
+                        mapping: finalMapping,
                         speed: speed,
                         token: token
                     ) { line in
@@ -87,6 +138,129 @@ final class RealDesktopDriver: DesktopDriver {
                 }
             }
         }
+    }
+
+    /// Builds the composite screenshot: active display large, thumbnails of
+    /// every display below (active one's thumbnail outlined in red, like
+    /// the native red thumbnail outline).
+    static func makeComposite(frames: [CapturedFrame], activeDisplayID requestedActive: CGDirectDisplayID?) -> CapturedFrame? {
+        guard frames.count > 1 else { return frames.first }
+        // The large view follows the mouse by default (native behavior).
+        let mouse = CGEvent(source: nil)?.location ?? .zero
+        var activeIndex = frames.firstIndex { $0.displayFrame.contains(mouse) }
+            ?? requestedActive.flatMap { id in frames.firstIndex { $0.displayID == id } }
+            ?? frames.firstIndex { $0.displayID == CGMainDisplayID() }
+            ?? 0
+        if !frames.indices.contains(activeIndex) { activeIndex = 0 }
+        let active = frames[activeIndex]
+        let width = active.imageWidth
+        let thumbWidth = width / frames.count
+        let thumbHeights = frames.map { frame -> Int in
+            max(1, Int((Double(frame.imageHeight) * Double(thumbWidth) / Double(max(1, frame.imageWidth))).rounded()))
+        }
+        let thumbHeight = min(240, thumbHeights.max() ?? 1)
+        let totalHeight = active.imageHeight + thumbHeight
+
+        guard let context = CGContext(
+            data: nil, width: width, height: totalHeight,
+            bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        context.setFillColor(CGColor(red: 0.08, green: 0.08, blue: 0.1, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: width, height: totalHeight))
+        // CGContext origin is bottom-left; the active image occupies the top.
+        func draw(_ image: CGImage, in rect: CGRect) {
+            let flipped = CGRect(x: rect.minX, y: CGFloat(totalHeight) - rect.maxY, width: rect.width, height: rect.height)
+            context.draw(image, in: flipped)
+        }
+        guard let activeImage = cgImage(from: active.data) else { return nil }
+        draw(activeImage, in: CGRect(x: 0, y: 0, width: width, height: active.imageHeight))
+        var thumbRects: [CGRect] = []
+        for (index, frame) in frames.enumerated() {
+            let rect = CGRect(x: index * thumbWidth, y: active.imageHeight, width: thumbWidth, height: thumbHeight)
+            thumbRects.append(rect)
+            if let image = cgImage(from: frame.data) {
+                draw(image, in: rect)
+            }
+            if index == activeIndex {
+                let flipped = CGRect(x: rect.minX, y: CGFloat(totalHeight) - rect.maxY, width: rect.width, height: rect.height)
+                context.setStrokeColor(CGColor(red: 1, green: 0.2, blue: 0.2, alpha: 1))
+                context.setLineWidth(5)
+                context.stroke(flipped)
+            }
+        }
+        guard let compositeImage = context.makeImage(),
+              let jpeg = ScreenCaptureService.jpegData(from: compositeImage, quality: 0.72) else { return nil }
+        let layout = CompositeDisplayLayout(
+            compositeWidth: width,
+            compositeHeight: totalHeight,
+            activeIndex: activeIndex,
+            activeRect: CGRect(x: 0, y: 0, width: width, height: active.imageHeight),
+            thumbnailRects: thumbRects,
+            displays: frames.map {
+                CompositeDisplayLayout.DisplayInfo(displayID: $0.displayID, displayFrame: $0.displayFrame, imageWidth: $0.imageWidth, imageHeight: $0.imageHeight)
+            }
+        )
+        var result = CapturedFrame(
+            data: jpeg,
+            imageWidth: width,
+            imageHeight: totalHeight,
+            displayFrame: active.displayFrame,
+            displayID: active.displayID,
+            capturedAt: Date()
+        )
+        result.compositeLayout = layout
+        return result
+    }
+
+    /// Translates composite-pixel actions into active-display image pixels.
+    /// A hit on a thumbnail is a peek: switch displays and discard the rest
+    /// of the batch, whose coordinates referred to the old large view
+    /// (the native app likewise drops stale-context commands).
+    static func translate(_ actions: [[String: Any]], layout: CompositeDisplayLayout) -> (actions: [[String: Any]], peekedDisplayID: CGDirectDisplayID?) {
+        var output: [[String: Any]] = []
+        func number(_ value: Any?) -> Double? {
+            if let v = value as? Double { return v }
+            if let v = value as? Int { return Double(v) }
+            if let v = value as? NSNumber { return v.doubleValue }
+            return nil
+        }
+        for action in actions {
+            let type = (action["type"] as? String ?? "").lowercased()
+            if let x = number(action["x"]), let y = number(action["y"]) {
+                switch layout.hitTest(x: CGFloat(x), y: CGFloat(y)) {
+                case .thumbnail(let index):
+                    return (output, layout.displays.indices.contains(index) ? layout.displays[index].displayID : nil)
+                case .active(let point):
+                    var copy = action
+                    copy["x"] = Double(point.x)
+                    copy["y"] = Double(point.y)
+                    output.append(copy)
+                case .outside:
+                    continue
+                }
+            } else if type == "drag", let path = action["path"] as? [Any], let first = path.first as? [Any], first.count >= 2,
+                      let fx = number(first[0]), let fy = number(first[1]) {
+                switch layout.hitTest(x: CGFloat(fx), y: CGFloat(fy)) {
+                case .thumbnail(let index):
+                    return (output, layout.displays.indices.contains(index) ? layout.displays[index].displayID : nil)
+                case .active:
+                    output.append(action) // path mapping handled by executor's active mapping via screen conversion below
+                case .outside:
+                    continue
+                }
+            } else {
+                output.append(action)
+            }
+            _ = type
+        }
+        return (output, nil)
+    }
+
+    static func cgImage(from data: Data) -> CGImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        return CGImageSourceCreateImageAtIndex(source, 0, nil)
     }
 
     func applyOverlay(commands: [String]) async -> (applied: Int, errors: [String]) {

@@ -16,6 +16,7 @@ enum AgentTools {
     - Be concise in your final message. The user is watching the screen, so do not narrate every micro-step; summarize what you did or what they should do next.
     - If a computer_call includes pending safety checks, execution will pause for the user's confirmation. Respect the outcome.
     - Do not ask the user unnecessary questions. Choose sensible defaults and complete the task.
+    - Multi-display: when several displays are attached, your screenshot is a composite — the active display large on top and a strip of thumbnails (one per display, active outlined in red) at the bottom. Coordinates are composite pixels. To look at another display, click its thumbnail once (that is a "peek": the next screenshot shows it large; do not click through in the same step). Thumbnails can be stale; always confirm in the large view before acting.
     - To open or switch to an app, call `skydive_open_app` with its name instead of using Spotlight — it is faster and more reliable. App names on disk are often in English even when the user uses a localized name (for example the user may say 网易云音乐 while the app is `NeteaseMusic`); if one name fails, try the other language's name before falling back to Spotlight.
     """
 

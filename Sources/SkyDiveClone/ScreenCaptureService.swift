@@ -129,6 +129,49 @@ final class ScreenCaptureService: NSObject, SCStreamDelegate {
         )
     }
 
+    /// Captures every display once (one enumeration for all), each excluding
+    /// this app's own windows. Ordered left-to-right, top-to-bottom like the
+    /// native thumbnail strip. Used by the multi-display composite path;
+    /// single-display setups keep using the streaming path above.
+    func captureAllDisplays(maxWidth: Int, quality: Double) async throws -> [CapturedFrame] {
+        guard CGPreflightScreenCaptureAccess() else {
+            throw SkydiveError.message("Screen Recording permission is missing.")
+        }
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        let ownPID = getpid()
+        let ownWindows = content.windows.filter { $0.owningApplication?.processID == ownPID }
+        let displays = content.displays.sorted {
+            let a = CGDisplayBounds($0.displayID), b = CGDisplayBounds($1.displayID)
+            return a.minY != b.minY ? a.minY < b.minY : a.minX < b.minX
+        }
+        var frames: [CapturedFrame] = []
+        for display in displays where display.width > 0 && display.height > 0 {
+            let filter = SCContentFilter(display: display, excludingWindows: ownWindows)
+            let width = min(maxWidth, display.width)
+            let height = max(1, Int((Double(display.height) * Double(width) / Double(display.width)).rounded()))
+            let config = SCStreamConfiguration()
+            config.width = width
+            config.height = height
+            config.minimumFrameInterval = CMTime(value: 1, timescale: 30)
+            config.showsCursor = true
+            config.capturesAudio = false
+            config.queueDepth = 3
+            config.pixelFormat = kCVPixelFormatType_32BGRA
+            config.scalesToFit = true
+            let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+            guard let jpeg = ScreenCaptureService.jpegData(from: image, quality: quality) else { continue }
+            frames.append(CapturedFrame(
+                data: jpeg,
+                imageWidth: image.width,
+                imageHeight: image.height,
+                displayFrame: CGDisplayBounds(display.displayID),
+                displayID: display.displayID,
+                capturedAt: Date()
+            ))
+        }
+        return frames
+    }
+
     // MARK: - Capture context & streaming internals
 
     private func resolveContext() async throws -> CachedContext {

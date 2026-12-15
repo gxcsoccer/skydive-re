@@ -422,6 +422,39 @@ enum CLI {
             print("  ok  invalid drawing command rejected")
         }
 
+        // Multi-display composite layout math
+        let layout = CompositeDisplayLayout(
+            compositeWidth: 1440, compositeHeight: 931 + 120,
+            activeIndex: 0,
+            activeRect: CGRect(x: 0, y: 0, width: 1440, height: 931),
+            thumbnailRects: [CGRect(x: 0, y: 931, width: 720, height: 120), CGRect(x: 720, y: 931, width: 720, height: 120)],
+            displays: [
+                CompositeDisplayLayout.DisplayInfo(displayID: 1, displayFrame: CGRect(x: 0, y: 0, width: 1728, height: 1117), imageWidth: 1440, imageHeight: 931),
+                CompositeDisplayLayout.DisplayInfo(displayID: 2, displayFrame: CGRect(x: 1728, y: 0, width: 1920, height: 1080), imageWidth: 1440, imageHeight: 810)
+            ]
+        )
+        if case .active(let point) = layout.hitTest(x: 720, y: 465) {
+            let screen = layout.activeScreenPoint(imagePoint: point)
+            try check(abs(screen.x - 864) < 1 && abs(screen.y - 558) < 2, "composite active hit maps to screen point")
+        } else { throw SkydiveError.message("selftest failed: composite active hit") }
+        if case .thumbnail(let index) = layout.hitTest(x: 800, y: 990) {
+            try check(index == 1, "composite thumbnail hit selects display")
+        } else { throw SkydiveError.message("selftest failed: composite thumbnail hit") }
+
+        // Composite builder over synthetic frames (multi-display path)
+        func syntheticFrame(id: CGDirectDisplayID, frame: CGRect, red: CGFloat) -> CapturedFrame? {
+            guard let ctx = CGContext(data: nil, width: 400, height: 300, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+            ctx.setFillColor(CGColor(red: red, green: 0.4, blue: 0.6, alpha: 1))
+            ctx.fill(CGRect(x: 0, y: 0, width: 400, height: 300))
+            guard let image = ctx.makeImage(), let jpeg = ScreenCaptureService.jpegData(from: image, quality: 0.8) else { return nil }
+            return CapturedFrame(data: jpeg, imageWidth: 400, imageHeight: 300, displayFrame: frame, displayID: id, capturedAt: Date())
+        }
+        if let f1 = syntheticFrame(id: 1, frame: CGRect(x: 0, y: 0, width: 800, height: 600), red: 0.9),
+           let f2 = syntheticFrame(id: 2, frame: CGRect(x: 800, y: 0, width: 800, height: 600), red: 0.2),
+           let composite = RealDesktopDriver.makeComposite(frames: [f1, f2], activeDisplayID: 2) {
+            try check(composite.imageWidth == 400 && composite.imageHeight > 300 && composite.compositeLayout != nil, "composite builder produces laid-out frame")
+        }
+
         // wireInput must never send more than one user image (computer tool rejects it)
         let multiImageHistory: [[String: Any]] = [
             ["role": "user", "content": [["type": "input_text", "text": "task"], ["type": "input_image", "image_url": "data:image/jpeg;base64,AAA", "detail": "original"]]],
