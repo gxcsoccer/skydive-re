@@ -496,13 +496,22 @@ enum CLI {
         try check(deferredTexts.contains { $0.contains("NOT executed") }, "deferred call prunes to NOT executed summary")
         try check(!deferredTexts.contains { $0.contains("Earlier step executed: click") && $0.contains("1") }, "deferred call is never summarized as executed")
 
-        // Voice double-delivery (segment + realtime) submits only once.
-        var deduper = VoiceSubmissionDeduper()
+        // Voice double-delivery (segment + realtime): the speech interval
+        // is the identity, so differently-worded transcripts of the same
+        // speech still submit only once, while a spoken repeat passes.
+        var deduper = UtteranceArbiter()
         let t0 = Date()
-        try check(deduper.shouldSubmit("Open the door.", now: t0), "voice deduper accepts first delivery")
-        try check(!deduper.shouldSubmit("open the door", now: t0.addingTimeInterval(2)), "voice deduper drops second delivery of same utterance")
-        try check(deduper.shouldSubmit("Close the window", now: t0.addingTimeInterval(3)), "voice deduper accepts a different utterance")
-        try check(deduper.shouldSubmit("Open the door", now: t0.addingTimeInterval(20)), "voice deduper accepts a repeat after the window")
+        try check(deduper.claim(start: t0, end: t0.addingTimeInterval(1.2), now: t0.addingTimeInterval(1.5)), "arbiter accepts first delivery of an utterance")
+        try check(!deduper.claim(start: t0.addingTimeInterval(0.1), end: t0.addingTimeInterval(1.1), now: t0.addingTimeInterval(3)), "arbiter drops the other pipeline's delivery of the same speech")
+        try check(deduper.claim(start: t0.addingTimeInterval(2.0), end: t0.addingTimeInterval(2.8), now: t0.addingTimeInterval(3.5)), "arbiter accepts a deliberate repeat (new speech, no overlap)")
+        try check(deduper.claim(start: t0.addingTimeInterval(10), end: t0.addingTimeInterval(11), now: t0.addingTimeInterval(12)), "arbiter accepts speech long after the first utterance")
+
+        // A post-open screenshot only counts if it postdates the opening.
+        let openTime = Date()
+        let staleFrame = CapturedFrame(data: Data(), imageWidth: 10, imageHeight: 10, displayFrame: .zero, displayID: 1, capturedAt: openTime.addingTimeInterval(-60))
+        let freshFrame = CapturedFrame(data: Data(), imageWidth: 10, imageHeight: 10, displayFrame: .zero, displayID: 1, capturedAt: openTime.addingTimeInterval(0.4))
+        try check(!AgentRunner.isPostOpenFrame(staleFrame, openedAt: openTime), "cached pre-open frame is rejected after open_app")
+        try check(AgentRunner.isPostOpenFrame(freshFrame, openedAt: openTime), "frame captured after opening is accepted")
 
         // Composite builder over synthetic frames (multi-display path)
         func syntheticFrame(id: CGDirectDisplayID, frame: CGRect, red: CGFloat) -> CapturedFrame? {
@@ -588,9 +597,13 @@ enum CLI {
 
         // Realtime voice: event parsing (delta / completed / error / session)
         let deltaJSON = Data(#"{"type":"conversation.item.input_audio_transcription.delta","delta":"hello "}"#.utf8)
-        try check(RealtimeAudio.parseEvent(deltaJSON) == .transcriptionDelta("hello "), "realtime delta event parsing")
+        try check(RealtimeAudio.parseEvent(deltaJSON) == .transcriptionDelta("hello ", itemID: nil), "realtime delta event parsing")
         let completedJSON = Data(#"{"type":"conversation.item.input_audio_transcription.completed","transcript":"open calculator"}"#.utf8)
-        try check(RealtimeAudio.parseEvent(completedJSON) == .transcriptionCompleted("open calculator"), "realtime completed event parsing")
+        try check(RealtimeAudio.parseEvent(completedJSON) == .transcriptionCompleted(transcript: "open calculator", itemID: nil), "realtime completed event parsing")
+        let startedJSON = Data(#"{"type":"input_audio_buffer.speech_started","item_id":"item_A"}"#.utf8)
+        try check(RealtimeAudio.parseEvent(startedJSON) == .speechStarted(itemID: "item_A"), "realtime speech_started carries item id")
+        let completedIDJSON = Data(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_A","transcript":"hi"}"#.utf8)
+        try check(RealtimeAudio.parseEvent(completedIDJSON) == .transcriptionCompleted(transcript: "hi", itemID: "item_A"), "realtime completed carries item id")
         let errorJSON = Data(#"{"type":"error","error":{"message":"bad model"}}"#.utf8)
         try check(RealtimeAudio.parseEvent(errorJSON) == .error("bad model"), "realtime error event parsing")
         try check(RealtimeAudio.parseEvent(Data(#"{"type":"session.updated"}"#.utf8)) == .sessionReady, "realtime session.updated parsing")

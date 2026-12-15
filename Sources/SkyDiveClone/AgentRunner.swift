@@ -294,14 +294,22 @@ final class AgentRunner {
                     // against the pre-open screenshot while its clicks land
                     // on the newly opened app — stop instead of guessing.
                     if let openedAppName {
+                        // The frame must provably postdate the opening: a
+                        // capture that *succeeds* with a cached pre-open
+                        // image is as dangerous as a failed one, because
+                        // the next clicks would land on the opened app.
+                        let openedAt = Date()
                         var fresh: CapturedFrame?
                         for attempt in 0..<3 {
-                            fresh = try? await driver.captureFrame()
-                            if fresh != nil { break }
+                            if let candidate = try? await driver.captureFrame(),
+                               Self.isPostOpenFrame(candidate, openedAt: openedAt) {
+                                fresh = candidate
+                                break
+                            }
                             if attempt < 2 { await sleepMilliseconds(300) }
                         }
                         guard let fresh else {
-                            return finish("Opened \(openedAppName), but the screen could not be captured afterwards, so I stopped before clicking anything.", stopped: true)
+                            return finish("Opened \(openedAppName), but no fresh screenshot of it could be captured, so I stopped before clicking anything.", stopped: true)
                         }
                         lastFrame = fresh
                         frame = fresh
@@ -334,6 +342,12 @@ final class AgentRunner {
         let text = finalText.isEmpty ? "Reached the maximum number of model steps without finishing." : finalText
         callbacks.onMessage(text)
         return finish(text)
+    }
+
+    /// A frame counts as post-open evidence only if it was captured after
+    /// the app finished opening (small tolerance for timestamp labeling).
+    static func isPostOpenFrame(_ frame: CapturedFrame, openedAt: Date) -> Bool {
+        frame.capturedAt >= openedAt.addingTimeInterval(-0.25)
     }
 
     /// Builds the payload actually sent to the API from the full local history.
