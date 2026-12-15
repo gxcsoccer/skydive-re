@@ -81,10 +81,10 @@ final class RealDesktopDriver: DesktopDriver {
             await MainActor.run { overlay.updateMapping(mapping) }
             debugLog("driver.captureFrame overlay mapping updated")
         }
-        frameLock.lock()
-        frameIndex += 1
-        let index = frameIndex
-        frameLock.unlock()
+        let index = frameLock.withLock { () -> Int in
+            frameIndex += 1
+            return frameIndex
+        }
         if let dir = saveFramesDirectory {
             let url = dir.appendingPathComponent(String(format: "frame-%03d.jpg", index))
             try? frame.data.write(to: url, options: .atomic)

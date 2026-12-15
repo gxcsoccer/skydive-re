@@ -66,16 +66,22 @@ final class ScreenCaptureService: NSObject, SCStreamDelegate {
     }
 
     /// Cheap sampled hash of a frame's pixels, for change detection.
+    /// Draws the frame into a 32×32 bitmap (4 KB) and hashes that, instead of
+    /// materializing the image's whole data provider (~5 MB) to sample it.
     static func frameHash(_ image: CGImage) -> Int {
-        guard let data = image.dataProvider?.data else { return 0 }
-        let bytes = CFDataGetBytePtr(data)
-        let length = CFDataGetLength(data)
-        guard let bytes, length > 0 else { return 0 }
-        var hash = length
-        var offset = 0
-        while offset < length {
-            hash = hash &* 31 &+ Int(bytes[offset])
-            offset += 8192
+        let side = 32
+        var pixels = [UInt8](repeating: 0, count: side * side * 4)
+        guard let context = CGContext(
+            data: &pixels, width: side, height: side,
+            bitsPerComponent: 8, bytesPerRow: side * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return 0 }
+        context.interpolationQuality = .low
+        context.draw(image, in: CGRect(x: 0, y: 0, width: side, height: side))
+        var hash = pixels.count
+        for index in stride(from: 0, to: pixels.count, by: 64) {
+            hash = hash &* 31 &+ Int(pixels[index])
         }
         return hash
     }
@@ -242,31 +248,35 @@ final class ScreenCaptureService: NSObject, SCStreamDelegate {
 
     private func captureViaStream(context: CachedContext, width: Int, height: Int, quality: Double) async throws -> CapturedFrame {
         try await ensureStream(context: context, width: width, height: height)
-        // Only serve a frame produced after this call began, so actions that
+        // Prefer a frame produced after this call began, so actions that
         // were just executed are actually reflected in the screenshot.
         let requestedAt = Date()
-        let deadline = requestedAt.addingTimeInterval(1.5)
+        let deadline = requestedAt.addingTimeInterval(0.6)
         var image: CGImage?
         while Date() < deadline {
-            streamLock.lock()
-            if latestStreamImageAt >= requestedAt.addingTimeInterval(-0.01), let latest = latestStreamImage {
-                image = latest
+            let fresh = streamLock.withLock { () -> CGImage? in
+                latestStreamImageAt >= requestedAt.addingTimeInterval(-0.01) ? latestStreamImage : nil
             }
-            streamLock.unlock()
-            if image != nil { break }
+            if let fresh { image = fresh; break }
             try await Task.sleep(nanoseconds: 8_000_000)
         }
+        if image == nil {
+            // A static screen produces no new stream frames (identical
+            // pixels); serve the latest one instead of waiting 1.5 s and
+            // tearing the stream down.
+            image = streamLock.withLock { latestStreamImage }
+        }
         guard let image else {
-            throw SkydiveError.message("stream produced no fresh frame in time")
+            throw SkydiveError.message("stream produced no frame in time")
         }
-        streamLock.lock()
-        streamFramesServed += 1
         let hash = Self.frameHash(image)
-        if hash != lastServedFrameHash {
-            streamFramesChanged += 1
-            lastServedFrameHash = hash
+        streamLock.withLock {
+            streamFramesServed += 1
+            if hash != lastServedFrameHash {
+                streamFramesChanged += 1
+                lastServedFrameHash = hash
+            }
         }
-        streamLock.unlock()
         guard let jpeg = ScreenCaptureService.jpegData(from: image, quality: quality) else {
             throw SkydiveError.message("Could not encode the streamed capture as JPEG.")
         }
@@ -282,9 +292,9 @@ final class ScreenCaptureService: NSObject, SCStreamDelegate {
     }
 
     private func ensureStream(context: CachedContext, width: Int, height: Int) async throws {
-        streamLock.lock()
-        let needsRestart = stream == nil || streamSize?.width != width || streamSize?.height != height
-        streamLock.unlock()
+        let needsRestart = streamLock.withLock {
+            stream == nil || streamSize?.width != width || streamSize?.height != height
+        }
         if !needsRestart { return }
         stopStream()
 
@@ -301,11 +311,11 @@ final class ScreenCaptureService: NSObject, SCStreamDelegate {
         let output = CaptureStreamOutput()
         output.onImage = { [weak self] image in
             guard let self else { return }
-            self.streamLock.lock()
-            self.latestStreamImage = image
-            self.latestStreamImageAt = Date()
-            self.streamFramesReceived += 1
-            self.streamLock.unlock()
+            self.streamLock.withLock {
+                self.latestStreamImage = image
+                self.latestStreamImageAt = Date()
+                self.streamFramesReceived += 1
+            }
         }
         let newStream = SCStream(filter: context.filter, configuration: config, delegate: self)
         do {
@@ -322,11 +332,11 @@ final class ScreenCaptureService: NSObject, SCStreamDelegate {
                 }
             }
         }
-        streamLock.lock()
-        stream = newStream
-        streamOutput = output
-        streamSize = (width, height)
-        streamLock.unlock()
+        streamLock.withLock {
+            stream = newStream
+            streamOutput = output
+            streamSize = (width, height)
+        }
         debugLog("capture: SCStream started \(width)x\(height)")
     }
 

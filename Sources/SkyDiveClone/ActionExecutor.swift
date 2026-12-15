@@ -3,7 +3,9 @@ import CoreGraphics
 import ApplicationServices
 
 /// Executes the batched actions returned by the Responses `computer` tool.
-final class ActionExecutor {
+/// Shared mutable state is guarded by `lock`; CGEvent posting is
+/// thread-safe, so the executor may be used from a worker queue.
+final class ActionExecutor: @unchecked Sendable {
     private let source = CGEventSource(stateID: .combinedSessionState)
     private let lock = NSLock()
     private var heldKeyCodes: [CGKeyCode: CGEventFlags] = [:]

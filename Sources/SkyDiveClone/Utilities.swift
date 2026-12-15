@@ -76,7 +76,7 @@ func loadEnvFile(at url: URL) throws -> [String: String] {
 }
 
 /// A small thread-safe cancellation flag shared between the UI and worker threads.
-final class CancellationToken {
+final class CancellationToken: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
 
