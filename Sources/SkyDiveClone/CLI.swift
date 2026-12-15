@@ -551,6 +551,79 @@ enum CLI {
         let appendObject = (try? JSONSerialization.jsonObject(with: RealtimeAudio.appendEvent(pcm: Data([1, 2, 3])))) as? [String: Any]
         try check(appendObject?["type"] as? String == "input_audio_buffer.append" && appendObject?["audio"] as? String == "AQID", "realtime append event encoding")
 
+        // Realtime voice: endpoint building cannot produce //realtime
+        let endpoint = RealtimeAudio.endpointURL(baseURL: URL(string: "https://api.openai.com/v1")!, model: "gpt-realtime-mini")
+        try check(endpoint?.absoluteString == "wss://api.openai.com/v1/realtime?model=gpt-realtime-mini", "realtime endpoint from https base")
+        let localEndpoint = RealtimeAudio.endpointURL(baseURL: URL(string: "http://127.0.0.1:8080/v1/")!, model: "m")
+        try check(localEndpoint?.absoluteString == "ws://127.0.0.1:8080/v1/realtime?model=m", "realtime endpoint from http base with trailing slash")
+
+        // Realtime voice: shared session factory applies the explicit proxy
+        let proxied = URLSessionFactory.configuration(proxyURL: "http://127.0.0.1:6152")
+        try check(
+            proxied.connectionProxyDictionary?["HTTPSProxy"] as? String == "127.0.0.1"
+                && proxied.connectionProxyDictionary?["HTTPSPort"] as? Int == 6152,
+            "session factory injects proxy"
+        )
+        try check(URLSessionFactory.configuration(proxyURL: nil).connectionProxyDictionary == nil, "session factory without proxy")
+
+        // Realtime voice: 100 ms frame batching
+        var batcher = PCMFrameBatcher()
+        try check(batcher.append(Data(count: 3000)).isEmpty && batcher.pendingBytes == 3000, "frame batcher holds partial frame")
+        let flushed = batcher.append(Data(count: 3000))
+        try check(flushed.count == 1 && flushed[0].count == PCMFrameBatcher.frameBytes && batcher.pendingBytes == 1200, "frame batcher emits 100ms frames")
+
+        // Realtime voice: streaming resampler keeps phase across chunks
+        var resampler = StreamingResampler()
+        let sineSource = (0..<48000).map { Float(sin(Double($0) * 0.05)) * 0.4 }
+        var totalOut = 0
+        var offset = 0
+        while offset < sineSource.count {
+            let chunk = Array(sineSource[offset..<min(offset + 1024, sineSource.count)])
+            totalOut += resampler.process(samples: chunk, sampleRate: 48000).count / 2
+            offset += 1024
+        }
+        try check(abs(totalOut - 24000) <= 4, "streaming resampler chunked total matches")
+        var resampler44 = StreamingResampler()
+        let out44 = resampler44.process(samples: Array(sineSource[0..<4410]), sampleRate: 44100).count / 2
+        try check(abs(out44 - 2400) <= 3, "streaming resampler handles 44.1k source")
+
+        // Overlay: the documented single-token coordinate form must parse
+        if case .annotation(let arrow) = try DrawingCommandParser.parse("arrow 520,420,450,350 red width 5") {
+            try check(arrow.kind == .arrow && arrow.points.count == 2 && abs(arrow.points[0].x - 520) < 0.01 && abs(arrow.points[1].x - 450) < 0.01, "drawing arrow single-token parser")
+        } else { throw SkydiveError.message("selftest failed: drawing arrow single-token parser") }
+        if case .annotation(let twoToken) = try DrawingCommandParser.parse("line 10,20 30,40") {
+            try check(twoToken.points.count == 2 && abs(twoToken.points[1].y - 40) < 0.01, "drawing line two-token parser")
+        } else { throw SkydiveError.message("selftest failed: drawing line two-token parser") }
+        for example in ["circle 420,310,70 blue width 6", "arrow 520,420,450,350 red width 5", "label 500,280 : Click here"] {
+            _ = try DrawingCommandParser.parse(example)
+        }
+        try check(true, "tool description overlay examples parse")
+
+        // Multi-display: peeked display sticks until the mouse crosses over
+        if let pf1 = syntheticFrame(id: 1, frame: CGRect(x: 0, y: 0, width: 800, height: 600), red: 0.9),
+           let pf2 = syntheticFrame(id: 2, frame: CGRect(x: 800, y: 0, width: 800, height: 600), red: 0.2) {
+            var mouseTracker: CGDirectDisplayID?
+            let firstIdx = RealDesktopDriver.resolveActiveIndex(frames: [pf1, pf2], mouseDisplayID: 1, requestedActive: 2, lastMouseDisplayID: &mouseTracker)
+            let peekIdx = RealDesktopDriver.resolveActiveIndex(frames: [pf1, pf2], mouseDisplayID: 1, requestedActive: 2, lastMouseDisplayID: &mouseTracker)
+            let crossedIdx = RealDesktopDriver.resolveActiveIndex(frames: [pf1, pf2], mouseDisplayID: 2, requestedActive: 1, lastMouseDisplayID: &mouseTracker)
+            try check(firstIdx == 0 && peekIdx == 1 && crossedIdx == 1, "active display resolution (mouse, peek-stick, cross-over)")
+        } else { throw SkydiveError.message("selftest failed: synthetic frames for display resolution") }
+
+        // Frame hash (tiny-bitmap sampling) distinguishes different frames
+        func solidImage(_ redValue: CGFloat) -> CGImage? {
+            guard let ctx = CGContext(data: nil, width: 64, height: 64, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+            ctx.setFillColor(CGColor(red: redValue, green: 0.3, blue: 0.5, alpha: 1))
+            ctx.fill(CGRect(x: 0, y: 0, width: 64, height: 64))
+            return ctx.makeImage()
+        }
+        if let imgA = solidImage(0.9), let imgB = solidImage(0.2) {
+            try check(
+                ScreenCaptureService.frameHash(imgA) == ScreenCaptureService.frameHash(imgA)
+                    && ScreenCaptureService.frameHash(imgA) != ScreenCaptureService.frameHash(imgB),
+                "frame hash is stable and distinguishes frames"
+            )
+        } else { throw SkydiveError.message("selftest failed: solid images for frame hash") }
+
         print("SELFTEST PASS (\(passed) checks)")
         return 0
     }

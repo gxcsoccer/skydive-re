@@ -250,9 +250,8 @@ final class RealtimeVoiceService {
             // Handshake watchdog: if session.updated has not arrived shortly,
             // fail so the caller falls back to segment transcription instead
             // of sitting in a half-open state with no voice path at all.
-            self.queue.asyncAfter(deadline: .now() + 8) { [weak self] in
-                guard let self,
-                      self.connectionGeneration == generation,
+            self.queue.asyncAfter(deadline: .now() + 8) {
+                guard self.connectionGeneration == generation,
                       !self.ready, !self.failed, self.task != nil else { return }
                 self.failLocked("realtime handshake timed out")
             }
