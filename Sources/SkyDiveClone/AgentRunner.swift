@@ -109,7 +109,7 @@ final class AgentRunner {
             callbacks.onStatus(.thinking)
             debugLog("runner: request \(requestCount) -> responses")
             let response = try await client.responses(
-                input: history,
+                input: Self.wireInput(history),
                 instructions: AgentTools.instructions,
                 tools: AgentTools.tools
             )
@@ -181,8 +181,10 @@ final class AgentRunner {
                     actionCount += actions.count
                     if token.isCancelled { return finish("", stopped: true) }
 
-                    // Give the UI a brief moment to settle before taking the observation screenshot.
-                    await sleepMilliseconds(220)
+                    // Brief settle only: ScreenCaptureKit enumeration already
+                    // adds ~200 ms before the shutter moment, so a long fixed
+                    // wait here was pure dead time on every step.
+                    await sleepMilliseconds(60)
                     if token.isCancelled { return finish("", stopped: true) }
                     let nextFrame = try await driver.captureFrame()
                     lastFrame = nextFrame
@@ -235,5 +237,66 @@ final class AgentRunner {
         let text = finalText.isEmpty ? "Reached the maximum number of model steps without finishing." : finalText
         callbacks.onMessage(text)
         return finish(text)
+    }
+
+    /// Builds the payload actually sent to the API from the full local history.
+    ///
+    /// Previously every request re-uploaded *every* screenshot taken so far
+    /// (base64 JPEG, ~270 KB each at 1440px), so request size, upload time and
+    /// image-token prefill grew quadratically with step count. Only the newest
+    /// screenshots are decision-relevant, so older `computer_call` /
+    /// `computer_call_output` pairs are collapsed into a one-line text summary
+    /// of the actions that were executed. (Replacing a screenshot with a
+    /// placeholder string is rejected by the API — the pair must go together.)
+    static func wireInput(_ history: [[String: Any]], keepScreenshots: Int = 2) -> [[String: Any]] {
+        func isImageBearing(_ item: [String: Any]) -> Bool {
+            if item["type"] as? String == "computer_call_output" { return true }
+            if let content = item["content"] as? [[String: Any]] {
+                return content.contains { $0["type"] as? String == "input_image" }
+            }
+            return false
+        }
+        let imageIndices = history.indices.filter { isImageBearing(history[$0]) }
+        guard imageIndices.count > keepScreenshots else { return history }
+        let kept = Set(imageIndices.suffix(keepScreenshots))
+        let dropped = Set(imageIndices.prefix(imageIndices.count - keepScreenshots))
+
+        // Precompute which computer_calls lose their output, and how to summarize them.
+        var droppedCallIDs = Set<String>()
+        var summaries: [String: String] = [:]
+        for item in history where item["type"] as? String == "computer_call" {
+            let callID = item["call_id"] as? String ?? ""
+            var actions = item["actions"] as? [[String: Any]] ?? []
+            if actions.isEmpty, let single = item["action"] as? [String: Any] { actions = [single] }
+            summaries[callID] = actions.map { ActionExecutor.summarize($0) }.joined(separator: ", ")
+        }
+        for index in dropped where history[index]["type"] as? String == "computer_call_output" {
+            droppedCallIDs.insert(history[index]["call_id"] as? String ?? "")
+        }
+
+        var result: [[String: Any]] = []
+        for (index, item) in history.enumerated() {
+            if let callID = item["call_id"] as? String,
+               item["type"] as? String == "computer_call", droppedCallIDs.contains(callID) {
+                continue
+            }
+            guard dropped.contains(index) else { result.append(item); continue }
+            if item["type"] as? String == "computer_call_output" {
+                let callID = item["call_id"] as? String ?? ""
+                result.append([
+                    "role": "user",
+                    "content": [[
+                        "type": "input_text",
+                        "text": "[Earlier step executed: \(summaries[callID] ?? "screenshot"). Its screenshot is omitted; a newer screenshot follows.]"
+                    ]]
+                ])
+            } else if var content = item["content"] as? [[String: Any]] {
+                var copy = item
+                content.removeAll { $0["type"] as? String == "input_image" }
+                copy["content"] = content
+                result.append(copy)
+            }
+        }
+        return result
     }
 }

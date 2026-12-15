@@ -5,6 +5,21 @@ import ScreenCaptureKit
 import UniformTypeIdentifiers
 
 final class ScreenCaptureService {
+    /// Cached shareable-content lookup. Enumerating `SCShareableContent` costs
+    /// ~200 ms and was paid on *every* frame; the display and our own window
+    /// set barely change during a task, so reuse them briefly. The filter is
+    /// display-based, so windows opened by other apps are still captured.
+    private struct CachedContext {
+        let filter: SCContentFilter
+        let displayFrame: CGRect
+        let displayWidth: Int
+        let displayHeight: Int
+        let displayID: CGDirectDisplayID
+        let cachedAt: Date
+    }
+    private var cachedContext: CachedContext?
+    private static let cacheTTL: TimeInterval = 10
+
     static var isPreflightAuthorized: Bool {
         CGPreflightScreenCaptureAccess()
     }
@@ -26,34 +41,55 @@ final class ScreenCaptureService {
             )
         }
 
-        let content: SCShareableContent
-        do {
-            debugLog("capture: SCShareableContent start")
-            content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-            debugLog("capture: SCShareableContent done displays=\(content.displays.count) windows=\(content.windows.count)")
-        } catch {
-            throw SkydiveError.message(
-                "ScreenCaptureKit could not enumerate displays: \(error.localizedDescription). Check Screen Recording permission and restart the app."
+        let mainID = CGMainDisplayID()
+        let filter: SCContentFilter
+        let displayFrame: CGRect
+        let displayPixelWidth: Int
+        let displayPixelHeight: Int
+        let displayID: CGDirectDisplayID
+        if let cached = cachedContext, cached.displayID == mainID,
+           Date().timeIntervalSince(cached.cachedAt) < Self.cacheTTL {
+            debugLog("capture: reusing cached SCShareableContent")
+            filter = cached.filter
+            displayFrame = cached.displayFrame
+            displayPixelWidth = cached.displayWidth
+            displayPixelHeight = cached.displayHeight
+            displayID = cached.displayID
+        } else {
+            let content: SCShareableContent
+            do {
+                debugLog("capture: SCShareableContent start")
+                content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                debugLog("capture: SCShareableContent done displays=\(content.displays.count) windows=\(content.windows.count)")
+            } catch {
+                throw SkydiveError.message(
+                    "ScreenCaptureKit could not enumerate displays: \(error.localizedDescription). Check Screen Recording permission and restart the app."
+                )
+            }
+            guard let display = content.displays.first(where: { $0.displayID == mainID }) ?? content.displays.first else {
+                throw SkydiveError.message("ScreenCaptureKit returned no displays.")
+            }
+            guard display.width > 0, display.height > 0 else {
+                throw SkydiveError.message("The selected display reports zero size.")
+            }
+            let ownPID = getpid()
+            let ownWindows = content.windows.filter { window in
+                window.owningApplication?.processID == ownPID
+            }
+            filter = SCContentFilter(display: display, excludingWindows: ownWindows)
+            displayFrame = CGDisplayBounds(display.displayID)
+            displayPixelWidth = display.width
+            displayPixelHeight = display.height
+            displayID = display.displayID
+            cachedContext = CachedContext(
+                filter: filter, displayFrame: displayFrame,
+                displayWidth: displayPixelWidth, displayHeight: displayPixelHeight,
+                displayID: displayID, cachedAt: Date()
             )
         }
 
-        let mainID = CGMainDisplayID()
-        guard let display = content.displays.first(where: { $0.displayID == mainID }) ?? content.displays.first else {
-            throw SkydiveError.message("ScreenCaptureKit returned no displays.")
-        }
-        let displayFrame = CGDisplayBounds(display.displayID)
-        guard display.width > 0, display.height > 0 else {
-            throw SkydiveError.message("The selected display reports zero size.")
-        }
-
-        let ownPID = getpid()
-        let ownWindows = content.windows.filter { window in
-            window.owningApplication?.processID == ownPID
-        }
-        let filter = SCContentFilter(display: display, excludingWindows: ownWindows)
-
-        let width = min(maxWidth, display.width)
-        let height = max(1, Int((Double(display.height) * Double(width) / Double(display.width)).rounded()))
+        let width = min(maxWidth, displayPixelWidth)
+        let height = max(1, Int((Double(displayPixelHeight) * Double(width) / Double(displayPixelWidth)).rounded()))
         let config = SCStreamConfiguration()
         config.width = width
         config.height = height
@@ -66,7 +102,7 @@ final class ScreenCaptureService {
 
         let image: CGImage
         do {
-            debugLog("capture: SCScreenshotManager start ownWindows=\(ownWindows.count) target=\(width)x\(height)")
+            debugLog("capture: SCScreenshotManager start target=\(width)x\(height)")
             image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
             debugLog("capture: SCScreenshotManager done \(image.width)x\(image.height)")
         } catch {
@@ -84,7 +120,7 @@ final class ScreenCaptureService {
             imageWidth: image.width,
             imageHeight: image.height,
             displayFrame: displayFrame,
-            displayID: display.displayID,
+            displayID: displayID,
             capturedAt: Date()
         )
     }
