@@ -74,7 +74,7 @@ swift build -c release
 | `OPENAI_API_KEY` | 无 | 必填 |
 | `SKYDIVE_MODEL` | `gpt-6.1-terra` | 使用的模型 |
 | `SKYDIVE_REASONING` | `low` | reasoning effort |
-| `SKYDIVE_MAX_STEPS` | `24` | 单任务最大模型轮数 |
+| `SKYDIVE_MAX_STEPS` | `40` | 单次预算的模型轮数；GUI 中耗尽时会弹窗询问是否再续一个额度，CLI 中直接结束 |
 | `SKYDIVE_IMAGE_MAX_WIDTH` | `1440` | 截图最大宽度 |
 | `SKYDIVE_JPEG_QUALITY` | `0.72` | 截图 JPEG 质量 |
 | `SKYDIVE_ACTION_SPEED` | `balanced` | `deliberate` / `balanced` / `fast` |

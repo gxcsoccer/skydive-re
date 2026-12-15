@@ -20,6 +20,10 @@ struct AgentCallbacks {
     var onUsage: (_ input: Int, _ output: Int) -> Void = { _, _ in }
     var onFrame: ((CapturedFrame) -> Void)? = nil
     var confirmSafety: (([String]) async -> Bool)? = nil
+    /// Called when the step budget runs out; return true to extend the
+    /// budget by another `maxSteps` chunk and keep going. Nil means the
+    /// run simply ends at the limit.
+    var onStepLimitReached: ((Int) async -> Bool)? = nil
 }
 
 struct AgentRunResult {
@@ -104,7 +108,9 @@ final class AgentRunner {
             ]
         ])
 
-        while requestCount < maxSteps {
+        var stepBudget = maxSteps
+        while true {
+        while requestCount < stepBudget {
             if token.isCancelled { return finish("", stopped: true) }
             requestCount += 1
             callbacks.onStatus(.thinking)
@@ -268,6 +274,16 @@ final class AgentRunner {
                 }
             }
             history.append(contentsOf: followUps)
+        }
+
+            // Budget exhausted without a final answer: give the host a
+            // chance to extend (the native client pauses on quota instead
+            // of discarding the task). Default (CLI) keeps the old behavior.
+            if token.isCancelled { break }
+            guard let onStepLimitReached = callbacks.onStepLimitReached else { break }
+            callbacks.onStatus(.waitingForConfirmation)
+            guard await onStepLimitReached(requestCount) else { break }
+            stepBudget += maxSteps
         }
 
         let text = finalText.isEmpty ? "Reached the maximum number of model steps without finishing." : finalText

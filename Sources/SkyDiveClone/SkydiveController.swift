@@ -243,6 +243,10 @@ final class SkydiveController: ObservableObject {
             guard let self else { return false }
             return await self.promptSafetyConfirmation(messages)
         }
+        callbacks.onStepLimitReached = { [weak self] usedSteps in
+            guard let self else { return false }
+            return await self.promptStepLimitContinuation(usedSteps: usedSteps)
+        }
 
         let runner = self.runner
         let driver = self.driver
@@ -515,6 +519,25 @@ final class SkydiveController: ObservableObject {
         setVoicePaused(false)
         overlay?.setStatus(nil)
         status = voice.isRunning ? .listening : .finished
+    }
+
+    /// Step budget exhausted: pause and ask, like the native client's quota
+    /// prompts, instead of silently discarding a long task.
+    private func promptStepLimitContinuation(usedSteps: Int) async -> Bool {
+        logger.log("step_limit_prompt", ["used": "\(usedSteps)", "chunk": "\(config.maxSteps)"])
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "Step limit reached"
+        alert.informativeText = "The task has used \(usedSteps) model rounds without finishing. Continue for another \(config.maxSteps) rounds, or stop here?"
+        alert.addButton(withTitle: "Continue")
+        alert.addButton(withTitle: "Stop")
+        NSApp.activate(ignoringOtherApps: true)
+        let approved = alert.runModal() == .alertFirstButtonReturn
+        logger.log("step_limit_decision", ["continue": "\(approved)"])
+        if approved {
+            status = .thinking
+        }
+        return approved
     }
 
     private func promptSafetyConfirmation(_ messages: [String]) async -> Bool {

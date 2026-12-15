@@ -44,7 +44,7 @@ struct Config {
         let transcribeModel = value("SKYDIVE_TRANSCRIBE_MODEL") ?? "gpt-4o-transcribe"
         let voiceMode = (value("SKYDIVE_VOICE_MODE") ?? "realtime").lowercased()
         let realtimeModel = value("SKYDIVE_REALTIME_MODEL") ?? "gpt-realtime-mini"
-        let maxSteps = max(1, Int(value("SKYDIVE_MAX_STEPS") ?? "") ?? 24)
+        let maxSteps = max(1, Int(value("SKYDIVE_MAX_STEPS") ?? "") ?? 40)
         let imageMaxWidth = max(480, Int(value("SKYDIVE_IMAGE_MAX_WIDTH") ?? "") ?? 1440)
         let jpegQuality = min(1.0, max(0.2, Double(value("SKYDIVE_JPEG_QUALITY") ?? "") ?? 0.72))
         let speed = ActionSpeed(rawValue: value("SKYDIVE_ACTION_SPEED") ?? "") ?? .balanced
