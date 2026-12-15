@@ -654,6 +654,23 @@ CodeDirectory v=20400 flags=0x2(adhoc)
 - 裸 `curl https://api.openai.com/v1/models` 时 DNS 得到异常地址（`162.125.18.133`）并 TLS 失败；通过 `curl --proxy http://127.0.0.1:6152` 返回 HTTP 200、94 个模型。
 - Swift `URLSession.shared` 自动读取系统代理，`/v1/models` 与 `/v1/responses` 均返回 200，因此复刻默认不硬编码代理；仅当环境给出 `HTTPS_PROXY` / `SKYDIVE_PROXY` 时才显式设置 `connectionProxyDictionary`。
 
+### 6.8 第二轮逆向：连续视频 / 实时语音 / 多显示器（等价复刻）
+
+本机 REA（`rea` CLI / MCP）不可用，改用与 REA 摘要同一证据层的本机工具链（`strings`）对原生 `Skydive` 二进制（17 MB）做增量挖掘，新增证据：
+
+- **视频**：`displayFrameRate`、`fpsCap`、`_configuredFPSCap`、`Capture Frame Rate`、LiveKit `setBitrate:framerate:` / `setMaxFramerate:`、"Local video encoding cannot keep up. Choose a lower FPS."——原生按质量档位联动分辨率/FPS/编码，帧率可配且有过载降级提示。
+- **音频**：`Skydive audio requires 48 kHz stereo PCM.`、Opus 编码（`opusPacketMilliseconds`、`Cannot create the Opus audio encoder.`）、`skydive.audioSampleRate`、`skydive.audioWindowSeconds`、`bufferedModelPCM` / `PendingPCM`——原生 48 kHz PCM 入、出经 Opus 打包成音频 token 流。
+- **多显示器**（模板原文）："Display IDs in thumbnail order (left,top,right,bottom in desktop points): … Coordinates are pixels in the image."、"Active view at top left ("、"Thumbnails may be stale or gray. Click a thumbnail (moveX,Y then click) to peek. Wait for a fresh picture… The large view follows the mouse by default. The red thumbnail outline marks the mouse['s display]"、"Drawings persist per display."，类型 `MultiDisplayComposition` / `MultiDisplayLayout` / `DisplayThumbnailSource`、`isPeekingDisplay`、`thumbnailCaptureEpoch`。
+- **默认键**：`skydive.displayFrameRate`、`skydive.clickQuietPeriodMilliseconds`、`skydive.keyboardQuietPeriodMilliseconds`、`skydive.modelSpeed` 等。
+
+在此之上按「公开 API 等价件」落地（私有 `/realtime/sd` 仍不仿造）：
+
+- **连续视频**：`SCStream` 30 fps 持续捕获 ring buffer（见 6.x 提速记录），新增帧级遥测——收到/取用/像素变化（采样哈希）三计数，`--bench-capture` 实测流开启 p50 36.5 ms vs 一次性截图 75.9 ms，且 12 次取用中 11 帧像素确有变化，证明取到的是新鲜帧而非缓存。
+- **多显示器**：`captureAllDisplays` 全屏合成——活动屏大图在上、全部屏幕缩略图条在下（上到下、左到右，活动屏 5 px 红框，对应原生 red outline 与模板文案）；`CompositeDisplayLayout.hitTest` 把模型坐标分发为活动屏动作或缩略图 peek（切换活动屏并丢弃该批剩余动作，对应原生 stale-context 语义）；纯布局与合成构建均有离线单测。本机只有一块显示器，真实多屏硬件未覆盖。
+- **实时语音**：公开 Realtime GA API（先用探针脚本实测：Beta 形状已被官方禁用返回 `beta_api_shape_disabled`；GA 形状 `session.type=realtime` + `audio.input.format=audio/pcm@24000` + `turn_detection.create_response=false` 握手成功；喂入 `say` 合成语音后收到 `conversation.item.input_audio_transcription.delta/completed`，全文正确）。主模型 `gpt-6.1-terra` 在 Realtime 返回 `invalid_model`，故默认 `gpt-realtime-mini`（`SKYDIVE_REALTIME_MODEL` 可覆盖）。实现：麦克风原始样本一路重采样 48k→24k PCM16 流入 WebSocket，服务器 VAD（阈值 0.5 / 前垫 300 ms / 静音 500 ms）切句，partial 实时显示在状态区（`AgentStatus.hearing`），completed 即提交；失败自动解开本地 VAD 抑制、回退分段转写并在 UI 提示。重采样与事件解析有 9 项新增离线单测（总 30 项）。麦克风实机说话路径仍需人工在 GUI 授予麦克风权限后 dogfood 复验。
+
+回归（本轮）：`--selftest` 30 项 PASS；`--mock-e2e` PASS（取件码 6249）；Fixture 任务 A（读码 7319）/ B（输入保存 `hello skydive`，空格完整）/ C（CMD+A 覆盖存 `skydive final`）全部以状态文件 `repr` 级核对通过；新包 Bundle 身份 `--capture` 抓屏成功（稳定签名未丢 TCC）。
+
 ## 7. 经验总结
 
 1. **先定位“真正的目标进程”，再选 REA 路线**。`/Applications` 里没有 `Codex.app`，但 ChatGPT.app 的 Resources 里藏着 `Skydive.app` 与 `Hyperdrive.app` 软链。通过 `ps`、`Contents/Resources` 清单和 Bundle ID 确认它是独立原生 App，避免把整个 Electron 壳当成逆向对象。
@@ -678,10 +695,10 @@ CodeDirectory v=20400 flags=0x2(adhoc)
 
 ### 8.1 已确认的局限
 
-- **私有实时通道未复刻**：没有调用 `/realtime/sd`，也没有连续 H.264/HEVC 视频轨和 48kHz 音频 token 流。因此首 token 延迟、边说边做、多显示器 peek 等体验与原生有差距。
-- **单显示器**：主屏捕获 + 主屏坐标映射；多显示器需要每屏截图、活动显示器切换和模型提示。
+- **私有实时通道未复刻**：没有调用 `/realtime/sd`；模型侧仍是「每轮一张最新帧」的 Responses 循环，没有把连续 H.264/HEVC 视频轨直接喂给模型的公开通道。本地已做到等价上限：SCStream 30 fps 持续管线 + 新鲜帧取用 + 变化检测遥测（6.8）。
+- **多显示器已实现但未实机验**：全屏合成 + 缩略图 peek 已落地并有离线单测（6.8）；本机只有一块显示器，真实多屏的 Retina 混合缩放、排列方向需在双屏机器上复验。
 - **动作词表不完整**：`hold / key_hold / release` 与 `symbolicHotKey` 没有接入 computer tool；键码表基于 US 布局，非 US 布局字符输入需使用 `type` 的 Unicode 路径。
-- **语音为分段转写**：VAD 静音 0.85 秒后才发送；没有 Realtime API 的流式音频与实时打断；麦克风实机路径未在本机授权验证。
+- **语音已流式化，实机待验**：Realtime 流式转写为默认路径（6.8，协议层已用合成语音实测全链路）；麦克风实机说话路径未在本机授权验证，需人工 dogfood；尚无语音打断正在执行的任务（final 在 busy 时按既有语义丢弃）。
 - **记忆与任务系统简化**：没有原生 SQLite 任务状态快照、笔记窗口、永久记忆与跨重启恢复；只有最近 3 轮文本上下文和 JSONL 日志。
 - **没有额度/计费 UI**：使用 API Key 计费；原生与 ChatGPT/Codex 共享额度、暂停确认、积分逻辑未实现。
 - **没有远程桌面、Feedback、Statsig、更新/快捷键 Helper、完整 onboarding 动画**。
@@ -690,9 +707,9 @@ CodeDirectory v=20400 flags=0x2(adhoc)
 
 ### 8.2 可以继续做的事
 
-1. 用 ScreenCaptureKit `SCStream` 做 2–4 fps 连续预览/ring buffer，结合按需 Batching，缩短“动作后等到新画面”的延迟；
-2. 多显示器支持：每屏 capture 缩略图，模型通过坐标或 `switch_display` 工具选择活动屏；
-3. 接入 Realtime API 或 GPT-Live（WebRTC/SDP）做流式语音与中文实时打断，并将语音转写替换为流式 transcript；
+1. ~~用 ScreenCaptureKit `SCStream` 做连续预览/ring buffer~~（已完成，30 fps + 帧遥测，见 6.8）；
+2. ~~多显示器支持~~（已完成合成图 + peek，见 6.8；待双屏实机复验）；
+3. ~~接入 Realtime API 做流式语音~~（已完成流式转写 + 自动回退，见 6.8；待麦克风实机复验与语音打断任务）；
 4. 将原生 `hold / symbolicHotKey` 与 modifier 动作补进 computer tool 适配层，增加非 US 布局的键位表；
 5. 增加任务笔记/记忆（基于本地 SQLite 或 Markdown notes）以及任务列表/历史回放 UI；
 6. 对 `skydive_overlay` 增加交互式关闭手柄、拖拽、墨迹式标注，接近原生 Ink/Platter；
