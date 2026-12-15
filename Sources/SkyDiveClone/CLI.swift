@@ -17,6 +17,7 @@ enum CLI {
       skydive --mock-e2e              Run the real OpenAI computer-use loop against a mock desktop
       skydive --transcribe FILE.wav   Transcribe a WAV file with the configured model
       skydive --exec-actions JSON     Developer utility: execute raw computer actions on this Mac
+      skydive --bench-capture [N]     Benchmark in-process screen capture latency
       skydive --selftest              Run offline unit checks (no network or permissions needed)
       skydive --help | --version
 

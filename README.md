@@ -55,6 +55,7 @@ swift build -c release
 ./.build/release/skydive --selftest                # 14 项离线单测
 ./.build/release/skydive --mock-e2e                # 真实 API + 合成桌面，成本约一次短任务
 ./.build/release/skydive --capture /tmp/screen.jpg # 抓主屏
+./.build/release/skydive --bench-capture 12        # 进程内连续截图延迟基准
 ./.build/release/skydive --task "打开 'Show pickup details' 并读出取件码" --max-steps 8 --speed fast
 ./.build/release/skydive --exec-actions '[{"type":"scroll","x":594,"y":570,"scroll_y":180}]'
 ./.build/release/skydive --transcribe /tmp/voice.wav
@@ -77,6 +78,7 @@ swift build -c release
 | `SKYDIVE_ACTION_SPEED` | `balanced` | `deliberate` / `balanced` / `fast` |
 | `SKYDIVE_TRANSCRIBE_MODEL` | `gpt-4o-transcribe` | 语音转写模型 |
 | `SKYDIVE_SPEAK` | `1` | 麦克风开启时是否朗读最终答复 |
+| `SKYDIVE_STREAM_CAPTURE` | `1` | `0` 时关闭 SCStream 持续捕获、回退一次性截图（A/B 对比用） |
 | `HTTPS_PROXY` / `SKYDIVE_PROXY` | 系统代理 | 显式代理覆盖；URLSession 默认会读取 macOS 系统代理 |
 | `SKYDIVE_ENV_FILE` | 自动查找 `.env` | `.env` 路径 |
 | `SKYDIVE_DEBUG` | 未开启 | `1` 时输出抓屏/请求阶段调试日志到 stderr |
