@@ -61,6 +61,7 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate {
     private var dragTotalX: CGFloat = 0
     private var dragTotalY: CGFloat = 0
     private var padEvents: [String] = []
+    private var keyEvents: [String] = []
 
     private var statePath: String {
         ProcessInfo.processInfo.environment["SKYDIVE_FIXTURE_STATE"] ?? "/tmp/skydive-fixture-state.json"
@@ -178,6 +179,20 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate {
         }
         content.addSubview(pad)
 
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(fieldTextChanged),
+            name: NSControl.textDidChangeNotification,
+            object: noteField
+        )
+        NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self else { return event }
+            if self.keyEvents.count < 120 {
+                self.keyEvents.append("keyCode=\(event.keyCode) chars=[\(event.characters ?? "")] ignoring=[\(event.charactersIgnoringModifiers ?? "")]")
+                self.writeState()
+            }
+            return event
+        }
         writeState()
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
@@ -203,11 +218,17 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate {
         writeState()
     }
 
+    @objc private func fieldTextChanged() {
+        writeState()
+    }
+
     private func writeState() {
         let state: [String: Any] = [
             "revealed": revealed,
+            "fieldText": noteField.stringValue,
             "savedText": savedText,
             "saveCount": saveCount,
+            "keyEvents": keyEvents,
             "scrollY": scrollView?.contentView.bounds.origin.y ?? 0,
             "dragTotalX": dragTotalX,
             "dragTotalY": dragTotalY,
