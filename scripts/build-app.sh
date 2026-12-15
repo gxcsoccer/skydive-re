@@ -58,7 +58,22 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-echo "==> Ad-hoc signing"
-codesign --force --deep --sign - "$APP" >/dev/null
+echo "==> Signing"
+# Prefer a stable signing identity when one is available. Ad-hoc signing
+# produces a new CDHash on every rebuild, and macOS ties Screen Recording /
+# Accessibility grants to the code signature — so an ad-hoc rebuilt app
+# silently loses its permissions and can no longer capture or click.
+# Override with SKYDIVE_SIGN_IDENTITY=- to force ad-hoc.
+SIGN_IDENTITY="${SKYDIVE_SIGN_IDENTITY:-}"
+if [ -z "$SIGN_IDENTITY" ]; then
+    SIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null \
+        | grep -oE '"(Apple Development|Developer ID Application):[^"]+"' \
+        | head -n 1 | tr -d '"')"
+fi
+if [ -z "$SIGN_IDENTITY" ]; then
+    SIGN_IDENTITY="-"
+fi
+echo "    identity: $SIGN_IDENTITY"
+codesign --force --deep --sign "$SIGN_IDENTITY" "$APP" >/dev/null
 codesign --verify --deep --strict "$APP"
 echo "Built $APP"
