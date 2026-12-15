@@ -6,6 +6,8 @@ struct Config {
     let model: String
     let reasoningEffort: String
     let transcribeModel: String
+    let voiceMode: String
+    let realtimeModel: String
     let maxSteps: Int
     let imageMaxWidth: Int
     let jpegQuality: Double
@@ -40,6 +42,8 @@ struct Config {
         let model = value("SKYDIVE_MODEL") ?? "gpt-6.1-terra"
         let reasoning = value("SKYDIVE_REASONING") ?? "low"
         let transcribeModel = value("SKYDIVE_TRANSCRIBE_MODEL") ?? "gpt-4o-transcribe"
+        let voiceMode = (value("SKYDIVE_VOICE_MODE") ?? "realtime").lowercased()
+        let realtimeModel = value("SKYDIVE_REALTIME_MODEL") ?? "gpt-realtime-mini"
         let maxSteps = max(1, Int(value("SKYDIVE_MAX_STEPS") ?? "") ?? 24)
         let imageMaxWidth = max(480, Int(value("SKYDIVE_IMAGE_MAX_WIDTH") ?? "") ?? 1440)
         let jpegQuality = min(1.0, max(0.2, Double(value("SKYDIVE_JPEG_QUALITY") ?? "") ?? 0.72))
@@ -58,6 +62,8 @@ struct Config {
             model: model,
             reasoningEffort: reasoning,
             transcribeModel: transcribeModel,
+            voiceMode: voiceMode,
+            realtimeModel: realtimeModel,
             maxSteps: maxSteps,
             imageMaxWidth: imageMaxWidth,
             jpegQuality: jpegQuality,

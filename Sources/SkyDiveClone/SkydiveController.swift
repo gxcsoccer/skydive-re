@@ -11,6 +11,7 @@ final class SkydiveController: ObservableObject {
     let executor: ActionExecutor
     let overlay: OverlayController?
     let voice: VoiceInputService
+    let realtimeVoice = RealtimeVoiceService()
     let speech: SpeechService
     let driver: RealDesktopDriver
     let runner: AgentRunner
@@ -49,6 +50,7 @@ final class SkydiveController: ObservableObject {
     private var activeTask: Task<Void, Never>?
     private var context: [(role: String, text: String)] = []
     private var isSpeakingOutput = false
+    private var realtimeActive = false
     private var totalInputTokens = 0
     private var totalOutputTokens = 0
     private var currentInstruction = ""
@@ -80,13 +82,50 @@ final class SkydiveController: ObservableObject {
         voice.onSegment = { [weak self] wav in
             Task { @MainActor in self?.handleVoiceSegment(wav) }
         }
+        voice.onRawSamples = { [weak self] samples, sampleRate in
+            self?.realtimeVoice.sendAudio(samples: samples, sampleRate: sampleRate)
+        }
+        realtimeVoice.onReady = { [weak self] in
+            Task { @MainActor in
+                guard let self, self.voice.isRunning else { return }
+                self.realtimeActive = true
+                self.logger.log("voice_realtime_ready", ["model": self.config.realtimeModel])
+                if !self.isBusy && !self.isSpeakingOutput {
+                    self.status = .listening
+                }
+            }
+        }
+        realtimeVoice.onPartial = { [weak self] partial in
+            Task { @MainActor in
+                guard let self, self.realtimeActive, self.voice.isRunning,
+                      !self.isBusy, !self.isSpeakingOutput else { return }
+                self.status = .hearing(partial)
+            }
+        }
+        realtimeVoice.onFinal = { [weak self] text in
+            Task { @MainActor in self?.handleVoiceTranscript(text, source: "realtime") }
+        }
+        realtimeVoice.onFailure = { [weak self] message in
+            Task { @MainActor in
+                guard let self else { return }
+                self.realtimeActive = false
+                self.voice.setSegmentsSuppressed(false)
+                self.logger.log("voice_realtime_fallback", ["message": message])
+                if self.voice.isRunning {
+                    self.permissionWarning = "Realtime voice unavailable (\(message)); using segment transcription instead."
+                    if !self.isBusy && !self.isSpeakingOutput {
+                        self.status = .listening
+                    }
+                }
+            }
+        }
         voice.onStateChange = { [weak self] on in
             Task { @MainActor in
                 guard let self else { return }
                 self.isMicrophoneOn = on
                 if on && !self.isBusy && !self.isSpeakingOutput {
                     self.status = .listening
-                } else if !on && self.status == .listening {
+                } else if !on && (self.status == .listening || self.isHearingStatus) {
                     self.status = .idle
                 }
             }
@@ -267,9 +306,12 @@ final class SkydiveController: ObservableObject {
 
     func toggleMicrophone() {
         if voice.isRunning {
+            realtimeVoice.disconnect()
+            realtimeActive = false
+            voice.setSegmentsSuppressed(false)
             voice.stop()
             isMicrophoneOn = false
-            if status == .listening { status = .idle }
+            if status == .listening || isHearingStatus { status = .idle }
         } else {
             Task { [weak self] in
                 guard let self else { return }
@@ -279,11 +321,22 @@ final class SkydiveController: ObservableObject {
                     if !self.isBusy && !self.isSpeakingOutput {
                         self.status = .listening
                     }
+                    if self.config.voiceMode == "realtime" {
+                        // Suppress local VAD segments while the streaming
+                        // transcriber connects; onFailure re-enables them.
+                        self.voice.setSegmentsSuppressed(true)
+                        self.realtimeVoice.connect(config: self.config)
+                    }
                 } catch {
                     self.showError(error.localizedDescription)
                 }
             }
         }
+    }
+
+    private var isHearingStatus: Bool {
+        if case .hearing = status { return true }
+        return false
     }
 
     func toggleActionSpeed() {
@@ -334,6 +387,12 @@ final class SkydiveController: ObservableObject {
     }
 
     // MARK: - Voice
+
+    private func handleVoiceTranscript(_ text: String, source: String) {
+        guard !isBusy, !isSpeakingOutput else { return }
+        logger.log("voice_transcript", ["text": text, "source": source])
+        submit(text)
+    }
 
     private func handleVoiceSegment(_ wav: Data) {
         guard !isBusy, !isSpeakingOutput else { return }

@@ -139,7 +139,7 @@ struct ComposerView: View {
     private var statusColor: Color {
         switch controller.status {
         case .idle: return .secondary
-        case .listening: return .green
+        case .listening, .hearing: return .green
         case .transcribing, .capturing, .thinking, .acting, .waitingForConfirmation: return .blue
         case .speaking: return .purple
         case .finished: return .green
@@ -150,7 +150,7 @@ struct ComposerView: View {
 
     private var statusSymbol: String {
         switch controller.status {
-        case .listening: return controller.isMicrophoneOn ? "waveform" : "ear"
+        case .listening, .hearing: return controller.isMicrophoneOn ? "waveform" : "ear"
         case .transcribing: return "waveform.badge.mic"
         case .capturing: return "viewfinder"
         case .thinking: return "sparkles"

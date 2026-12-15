@@ -515,6 +515,39 @@ enum CLI {
         }
         try check(detected != nil && (detected?.count ?? 0) > 44, "voice activity detector emits a WAV segment")
 
+        // Realtime voice: 48 kHz -> 24 kHz PCM16 resampling halves the sample count
+        let sine48k = (0..<4800).map { Float(sin(Double($0) * 0.05)) * 0.4 }
+        let pcm24k = RealtimeAudio.pcm16Data(samples: sine48k, from: 48000)
+        try check(pcm24k.count == 2400 * 2, "realtime resample 48k->24k halves samples")
+        let pcmSameRate = RealtimeAudio.pcm16Data(samples: sine48k, from: 24000)
+        try check(pcmSameRate.count == 4800 * 2, "realtime resample at target rate keeps count")
+        try check(RealtimeAudio.pcm16Data(samples: [], from: 48000).isEmpty, "realtime resample handles empty input")
+
+        // Realtime voice: event parsing (delta / completed / error / session)
+        let deltaJSON = Data(#"{"type":"conversation.item.input_audio_transcription.delta","delta":"hello "}"#.utf8)
+        try check(RealtimeAudio.parseEvent(deltaJSON) == .transcriptionDelta("hello "), "realtime delta event parsing")
+        let completedJSON = Data(#"{"type":"conversation.item.input_audio_transcription.completed","transcript":"open calculator"}"#.utf8)
+        try check(RealtimeAudio.parseEvent(completedJSON) == .transcriptionCompleted("open calculator"), "realtime completed event parsing")
+        let errorJSON = Data(#"{"type":"error","error":{"message":"bad model"}}"#.utf8)
+        try check(RealtimeAudio.parseEvent(errorJSON) == .error("bad model"), "realtime error event parsing")
+        try check(RealtimeAudio.parseEvent(Data(#"{"type":"session.updated"}"#.utf8)) == .sessionReady, "realtime session.updated parsing")
+
+        // Realtime voice: session.update uses the GA shape with server VAD and no auto-response
+        let sessionEvent = RealtimeAudio.sessionUpdateEvent(realtimeModel: "gpt-realtime-mini", transcribeModel: "gpt-4o-transcribe")
+        let sessionObject = (try? JSONSerialization.jsonObject(with: sessionEvent)) as? [String: Any]
+        let sessionBody = sessionObject?["session"] as? [String: Any]
+        let inputBody = (sessionBody?["audio"] as? [String: Any])?["input"] as? [String: Any]
+        let turnDetection = inputBody?["turn_detection"] as? [String: Any]
+        try check(
+            sessionObject?["type"] as? String == "session.update"
+                && sessionBody?["type"] as? String == "realtime"
+                && turnDetection?["type"] as? String == "server_vad"
+                && turnDetection?["create_response"] as? Bool == false,
+            "realtime session.update GA shape"
+        )
+        let appendObject = (try? JSONSerialization.jsonObject(with: RealtimeAudio.appendEvent(pcm: Data([1, 2, 3])))) as? [String: Any]
+        try check(appendObject?["type"] as? String == "input_audio_buffer.append" && appendObject?["audio"] as? String == "AQID", "realtime append event encoding")
+
         print("SELFTEST PASS (\(passed) checks)")
         return 0
     }

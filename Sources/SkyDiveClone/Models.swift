@@ -124,6 +124,7 @@ enum ActionSpeed: String {
 enum AgentStatus: Equatable {
     case idle
     case listening
+    case hearing(String)
     case transcribing
     case capturing
     case thinking
@@ -138,6 +139,7 @@ enum AgentStatus: Equatable {
         switch self {
         case .idle: return "Ready"
         case .listening: return "Listening…"
+        case .hearing(let partial): return "🎙 \(partial)"
         case .transcribing: return "Transcribing…"
         case .capturing: return "Looking at the screen…"
         case .thinking: return "Thinking…"

@@ -123,10 +123,14 @@ final class VoiceInputService {
     private var detector: VoiceActivityDetector?
     private var running = false
     private var paused = false
+    private var segmentsSuppressed = false
     private var sampleRate: Double = 48000
     private var hasTap = false
 
     var onSegment: ((Data) -> Void)?
+    /// Raw mono Float samples straight from the tap (for streaming consumers
+    /// such as the Realtime transcription socket). Fires on the processing queue.
+    var onRawSamples: (([Float], Double) -> Void)?
     var onLevel: ((Float) -> Void)?
     var onStateChange: ((Bool) -> Void)?
     var onError: ((String) -> Void)?
@@ -142,6 +146,15 @@ final class VoiceInputService {
             AVCaptureDevice.requestAccess(for: .audio) { granted in
                 continuation.resume(returning: granted)
             }
+        }
+    }
+
+    /// When suppressed, local VAD segments are not emitted (a streaming
+    /// transcriber is consuming `onRawSamples` instead). Raw samples keep flowing.
+    func setSegmentsSuppressed(_ value: Bool) {
+        processingQueue.async {
+            self.segmentsSuppressed = value
+            if value { self.detector?.reset() }
         }
     }
 
@@ -213,9 +226,10 @@ final class VoiceInputService {
     private func handle(samples: [Float]) {
         processingQueue.async {
             if self.paused { return }
+            self.onRawSamples?(samples, self.sampleRate)
             let now = ProcessInfo.processInfo.systemUptime
             let level = VoiceActivityDetector.rms(samples)
-            let wav = self.detector?.process(samples: samples, timestamp: now)
+            let wav = self.segmentsSuppressed ? nil : self.detector?.process(samples: samples, timestamp: now)
             if let levelCallback = self.onLevel {
                 DispatchQueue.main.async { levelCallback(min(1, level * 12)) }
             }
