@@ -17,7 +17,9 @@ final class RealDesktopDriver: DesktopDriver {
     /// the most recent composite frame (nil in single-display mode).
     private var activeDisplayID: CGDirectDisplayID?
     private var lastLayout: CompositeDisplayLayout?
-    private var displayCountCache: (count: Int, at: Date)?
+    /// Display the mouse was last seen on; a peeked display stays large
+    /// until the mouse actually crosses to another display.
+    private var lastMouseDisplayID: CGDirectDisplayID?
 
     init(
         captureService: ScreenCaptureService,
@@ -49,17 +51,16 @@ final class RealDesktopDriver: DesktopDriver {
     func captureFrame() async throws -> CapturedFrame {
         debugLog("driver.captureFrame start")
         // Multi-display path: composite of all displays when more than one is
-        // attached (count is cached briefly to keep the single-display path
-        // on the low-latency stream).
+        // attached. The count comes from CGGetActiveDisplayList (cheap), not
+        // from a throwaway full capture every 60 s.
         let multiFrames: [CapturedFrame]
-        if let cache = displayCountCache, Date().timeIntervalSince(cache.at) < 60, cache.count <= 1 {
-            multiFrames = []
-        } else {
+        if Self.activeDisplayCount() > 1 {
             multiFrames = (try? await captureService.captureAllDisplays(maxWidth: imageMaxWidth, quality: jpegQuality)) ?? []
-            displayCountCache = (multiFrames.count, Date())
+        } else {
+            multiFrames = []
         }
         var frame: CapturedFrame
-        if multiFrames.count > 1, let composite = Self.makeComposite(frames: multiFrames, activeDisplayID: activeDisplayID) {
+        if multiFrames.count > 1, let composite = Self.makeComposite(frames: multiFrames, activeDisplayID: activeDisplayID, lastMouseDisplayID: &lastMouseDisplayID) {
             frame = composite
             lastLayout = composite.compositeLayout
             activeDisplayID = composite.compositeLayout?.activeDisplayID
@@ -144,13 +145,28 @@ final class RealDesktopDriver: DesktopDriver {
     /// every display below (active one's thumbnail outlined in red, like
     /// the native red thumbnail outline).
     static func makeComposite(frames: [CapturedFrame], activeDisplayID requestedActive: CGDirectDisplayID?) -> CapturedFrame? {
+        var tracker: CGDirectDisplayID?
+        return makeComposite(frames: frames, activeDisplayID: requestedActive, lastMouseDisplayID: &tracker)
+    }
+
+    static func makeComposite(
+        frames: [CapturedFrame],
+        activeDisplayID requestedActive: CGDirectDisplayID?,
+        lastMouseDisplayID: inout CGDirectDisplayID?
+    ) -> CapturedFrame? {
         guard frames.count > 1 else { return frames.first }
-        // The large view follows the mouse by default (native behavior).
+        // The large view follows the mouse by default (native behavior),
+        // but a peeked display stays large until the mouse actually crosses
+        // to another display — peek does not move the mouse, so the mouse's
+        // display must not immediately win again on the next frame.
         let mouse = CGEvent(source: nil)?.location ?? .zero
-        var activeIndex = frames.firstIndex { $0.displayFrame.contains(mouse) }
-            ?? requestedActive.flatMap { id in frames.firstIndex { $0.displayID == id } }
-            ?? frames.firstIndex { $0.displayID == CGMainDisplayID() }
-            ?? 0
+        let mouseDisplayID = frames.first { $0.displayFrame.contains(mouse) }?.displayID
+        var activeIndex = Self.resolveActiveIndex(
+            frames: frames,
+            mouseDisplayID: mouseDisplayID,
+            requestedActive: requestedActive,
+            lastMouseDisplayID: &lastMouseDisplayID
+        )
         if !frames.indices.contains(activeIndex) { activeIndex = 0 }
         let active = frames[activeIndex]
         let width = active.imageWidth
@@ -212,6 +228,41 @@ final class RealDesktopDriver: DesktopDriver {
         )
         result.compositeLayout = layout
         return result
+    }
+
+    /// Number of currently active displays, straight from Quartz — cheap
+    /// enough to ask on every capture (no throwaway screenshot needed).
+    static func activeDisplayCount() -> Int {
+        var count: UInt32 = 0
+        CGGetActiveDisplayList(0, nil, &count)
+        return Int(count)
+    }
+
+    /// Decides which display is shown large. The mouse's display wins only
+    /// when the mouse has actually moved to a different display since the
+    /// last frame; otherwise an explicitly peeked display (`requestedActive`)
+    /// stays in charge. Pure and unit-tested.
+    static func resolveActiveIndex(
+        frames: [CapturedFrame],
+        mouseDisplayID: CGDirectDisplayID?,
+        requestedActive: CGDirectDisplayID?,
+        lastMouseDisplayID: inout CGDirectDisplayID?
+    ) -> Int {
+        func index(of id: CGDirectDisplayID?) -> Int? {
+            guard let id else { return nil }
+            return frames.firstIndex { $0.displayID == id }
+        }
+        if let mouseDisplayID, mouseDisplayID != lastMouseDisplayID, let mouseIndex = index(of: mouseDisplayID) {
+            lastMouseDisplayID = mouseDisplayID
+            return mouseIndex
+        }
+        if let requestedIndex = index(of: requestedActive) {
+            return requestedIndex
+        }
+        if let mouseIndex = index(of: mouseDisplayID) {
+            return mouseIndex
+        }
+        return index(of: CGMainDisplayID()) ?? 0
     }
 
     /// Translates composite-pixel actions into active-display image pixels.
