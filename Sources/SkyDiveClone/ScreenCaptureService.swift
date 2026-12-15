@@ -3,8 +3,25 @@ import CoreGraphics
 import ImageIO
 import ScreenCaptureKit
 import UniformTypeIdentifiers
+import CoreImage
 
-final class ScreenCaptureService {
+/// Receives frames from a running `SCStream` and keeps the newest one as a
+/// `CGImage`, so a capture request can be served from the ring buffer
+/// instead of paying for a one-shot screenshot each time.
+private final class CaptureStreamOutput: NSObject, SCStreamOutput {
+    var onImage: ((CGImage) -> Void)?
+    private let ciContext = CIContext()
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .screen, sampleBuffer.isValid,
+              let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
+        guard let cgImage = ciContext.createCGImage(ciImage, from: ciImage.extent) else { return }
+        onImage?(cgImage)
+    }
+}
+
+final class ScreenCaptureService: NSObject, SCStreamDelegate {
     /// Cached shareable-content lookup. Enumerating `SCShareableContent` costs
     /// ~200 ms and was paid on *every* frame; the display and our own window
     /// set barely change during a task, so reuse them briefly. The filter is
@@ -19,6 +36,22 @@ final class ScreenCaptureService {
     }
     private var cachedContext: CachedContext?
     private static let cacheTTL: TimeInterval = 10
+
+    // MARK: - Streaming capture (ring buffer)
+
+    /// One-shot `SCScreenshotManager` captures cost ~80 ms each even with a
+    /// cached filter. A running `SCStream` keeps the latest frame ready, so
+    /// serving a capture costs only "wait for the next fresh frame + JPEG
+    /// encode". Disable with `SKYDIVE_STREAM_CAPTURE=0`.
+    private let streamEnabled = ProcessInfo.processInfo.environment["SKYDIVE_STREAM_CAPTURE"] != "0"
+    private var stream: SCStream?
+    private var streamOutput: CaptureStreamOutput?
+    private var streamSize: (width: Int, height: Int)?
+    private let streamLock = NSLock()
+    private var latestStreamImage: CGImage?
+    private var latestStreamImageAt = Date.distantPast
+    private var lastStreamCaptureAt = Date.distantPast
+    private var idleStopItem: DispatchWorkItem?
 
     static var isPreflightAuthorized: Bool {
         CGPreflightScreenCaptureAccess()
@@ -41,55 +74,26 @@ final class ScreenCaptureService {
             )
         }
 
-        let mainID = CGMainDisplayID()
-        let filter: SCContentFilter
-        let displayFrame: CGRect
-        let displayPixelWidth: Int
-        let displayPixelHeight: Int
-        let displayID: CGDirectDisplayID
-        if let cached = cachedContext, cached.displayID == mainID,
-           Date().timeIntervalSince(cached.cachedAt) < Self.cacheTTL {
-            debugLog("capture: reusing cached SCShareableContent")
-            filter = cached.filter
-            displayFrame = cached.displayFrame
-            displayPixelWidth = cached.displayWidth
-            displayPixelHeight = cached.displayHeight
-            displayID = cached.displayID
-        } else {
-            let content: SCShareableContent
-            do {
-                debugLog("capture: SCShareableContent start")
-                content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-                debugLog("capture: SCShareableContent done displays=\(content.displays.count) windows=\(content.windows.count)")
-            } catch {
-                throw SkydiveError.message(
-                    "ScreenCaptureKit could not enumerate displays: \(error.localizedDescription). Check Screen Recording permission and restart the app."
-                )
-            }
-            guard let display = content.displays.first(where: { $0.displayID == mainID }) ?? content.displays.first else {
-                throw SkydiveError.message("ScreenCaptureKit returned no displays.")
-            }
-            guard display.width > 0, display.height > 0 else {
-                throw SkydiveError.message("The selected display reports zero size.")
-            }
-            let ownPID = getpid()
-            let ownWindows = content.windows.filter { window in
-                window.owningApplication?.processID == ownPID
-            }
-            filter = SCContentFilter(display: display, excludingWindows: ownWindows)
-            displayFrame = CGDisplayBounds(display.displayID)
-            displayPixelWidth = display.width
-            displayPixelHeight = display.height
-            displayID = display.displayID
-            cachedContext = CachedContext(
-                filter: filter, displayFrame: displayFrame,
-                displayWidth: displayPixelWidth, displayHeight: displayPixelHeight,
-                displayID: displayID, cachedAt: Date()
-            )
-        }
+        let context = try await resolveContext()
+        let filter = context.filter
+        let displayFrame = context.displayFrame
+        let displayPixelWidth = context.displayWidth
+        let displayPixelHeight = context.displayHeight
+        let displayID = context.displayID
 
         let width = min(maxWidth, displayPixelWidth)
         let height = max(1, Int((Double(displayPixelHeight) * Double(width) / Double(displayPixelWidth)).rounded()))
+
+        if streamEnabled {
+            do {
+                return try await captureViaStream(
+                    context: context, width: width, height: height, quality: quality
+                )
+            } catch {
+                debugLog("capture: stream path failed (\(error.localizedDescription)); falling back to one-shot")
+                stopStream()
+            }
+        }
         let config = SCStreamConfiguration()
         config.width = width
         config.height = height
@@ -123,6 +127,169 @@ final class ScreenCaptureService {
             displayID: displayID,
             capturedAt: Date()
         )
+    }
+
+    // MARK: - Capture context & streaming internals
+
+    private func resolveContext() async throws -> CachedContext {
+        let mainID = CGMainDisplayID()
+        if let cached = cachedContext, cached.displayID == mainID,
+           Date().timeIntervalSince(cached.cachedAt) < Self.cacheTTL {
+            debugLog("capture: reusing cached SCShareableContent")
+            return cached
+        }
+        let content: SCShareableContent
+        do {
+            debugLog("capture: SCShareableContent start")
+            content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            debugLog("capture: SCShareableContent done displays=\(content.displays.count) windows=\(content.windows.count)")
+        } catch {
+            throw SkydiveError.message(
+                "ScreenCaptureKit could not enumerate displays: \(error.localizedDescription). Check Screen Recording permission and restart the app."
+            )
+        }
+        guard let display = content.displays.first(where: { $0.displayID == mainID }) ?? content.displays.first else {
+            throw SkydiveError.message("ScreenCaptureKit returned no displays.")
+        }
+        guard display.width > 0, display.height > 0 else {
+            throw SkydiveError.message("The selected display reports zero size.")
+        }
+        let ownPID = getpid()
+        let ownWindows = content.windows.filter { window in
+            window.owningApplication?.processID == ownPID
+        }
+        let resolved = CachedContext(
+            filter: SCContentFilter(display: display, excludingWindows: ownWindows),
+            displayFrame: CGDisplayBounds(display.displayID),
+            displayWidth: display.width,
+            displayHeight: display.height,
+            displayID: display.displayID,
+            cachedAt: Date()
+        )
+        cachedContext = resolved
+        return resolved
+    }
+
+    private func captureViaStream(context: CachedContext, width: Int, height: Int, quality: Double) async throws -> CapturedFrame {
+        try await ensureStream(context: context, width: width, height: height)
+        // Only serve a frame produced after this call began, so actions that
+        // were just executed are actually reflected in the screenshot.
+        let requestedAt = Date()
+        let deadline = requestedAt.addingTimeInterval(1.5)
+        var image: CGImage?
+        while Date() < deadline {
+            streamLock.lock()
+            if latestStreamImageAt >= requestedAt.addingTimeInterval(-0.01), let latest = latestStreamImage {
+                image = latest
+            }
+            streamLock.unlock()
+            if image != nil { break }
+            try await Task.sleep(nanoseconds: 8_000_000)
+        }
+        guard let image else {
+            throw SkydiveError.message("stream produced no fresh frame in time")
+        }
+        guard let jpeg = ScreenCaptureService.jpegData(from: image, quality: quality) else {
+            throw SkydiveError.message("Could not encode the streamed capture as JPEG.")
+        }
+        scheduleStreamIdleStop()
+        return CapturedFrame(
+            data: jpeg,
+            imageWidth: image.width,
+            imageHeight: image.height,
+            displayFrame: context.displayFrame,
+            displayID: context.displayID,
+            capturedAt: Date()
+        )
+    }
+
+    private func ensureStream(context: CachedContext, width: Int, height: Int) async throws {
+        streamLock.lock()
+        let needsRestart = stream == nil || streamSize?.width != width || streamSize?.height != height
+        streamLock.unlock()
+        if !needsRestart { return }
+        stopStream()
+
+        let config = SCStreamConfiguration()
+        config.width = width
+        config.height = height
+        config.minimumFrameInterval = CMTime(value: 1, timescale: 30)
+        config.showsCursor = true
+        config.capturesAudio = false
+        config.queueDepth = 5
+        config.pixelFormat = kCVPixelFormatType_32BGRA
+        config.scalesToFit = true
+
+        let output = CaptureStreamOutput()
+        output.onImage = { [weak self] image in
+            guard let self else { return }
+            self.streamLock.lock()
+            self.latestStreamImage = image
+            self.latestStreamImageAt = Date()
+            self.streamLock.unlock()
+        }
+        let newStream = SCStream(filter: context.filter, configuration: config, delegate: self)
+        do {
+            try newStream.addStreamOutput(output, type: .screen, sampleHandlerQueue: DispatchQueue(label: "com.skydiveclone.capture-stream"))
+        } catch {
+            throw SkydiveError.message("could not add stream output: \(error.localizedDescription)")
+        }
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            newStream.startCapture { error in
+                if let error {
+                    continuation.resume(throwing: SkydiveError.message("stream start failed: \(error.localizedDescription)"))
+                } else {
+                    continuation.resume(returning: ())
+                }
+            }
+        }
+        streamLock.lock()
+        stream = newStream
+        streamOutput = output
+        streamSize = (width, height)
+        streamLock.unlock()
+        debugLog("capture: SCStream started \(width)x\(height)")
+    }
+
+    private func stopStream() {
+        streamLock.lock()
+        let running = stream
+        stream = nil
+        streamOutput = nil
+        streamSize = nil
+        latestStreamImage = nil
+        latestStreamImageAt = .distantPast
+        streamLock.unlock()
+        running?.stopCapture { _ in }
+    }
+
+    /// The stream only needs to live while a task is actively capturing;
+    /// stop it after 15 s without a capture to avoid idle CPU/battery cost.
+    private func scheduleStreamIdleStop() {
+        streamLock.lock()
+        lastStreamCaptureAt = Date()
+        idleStopItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.streamLock.lock()
+            let idle = Date().timeIntervalSince(self.lastStreamCaptureAt)
+            self.streamLock.unlock()
+            if idle >= 15 { self.stopStream() }
+        }
+        idleStopItem = item
+        streamLock.unlock()
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 15, execute: item)
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        debugLog("capture: SCStream stopped with error \(error.localizedDescription)")
+        streamLock.lock()
+        if self.stream === stream {
+            self.stream = nil
+            streamOutput = nil
+            streamSize = nil
+        }
+        streamLock.unlock()
     }
 
     static func jpegData(from image: CGImage, quality: Double) -> Data? {
