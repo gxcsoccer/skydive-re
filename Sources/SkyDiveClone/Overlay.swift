@@ -146,12 +146,34 @@ enum DrawingCommandParser {
 
         var points: [CGPoint] = []
         if kind == .polyline {
-            while let token = tokens.first, let point = parsePoint(token) {
-                points.append(point)
+            while let token = tokens.first {
+                let sequence = Self.parsePointSequence(token)
+                guard !sequence.isEmpty else { break }
+                points.append(contentsOf: sequence)
                 tokens.removeFirst()
             }
             guard points.count >= 2 else {
                 throw SkydiveError.message("polyline needs at least two points")
+            }
+        } else if kind == .line || kind == .arrow || kind == .rect || kind == .platter {
+            // The documented form is one token "X1,Y1,X2,Y2"; the two-token
+            // form "X1,Y1 X2,Y2" is accepted as well.
+            guard let first = tokens.first else {
+                throw SkydiveError.message("\(command) needs coordinate token(s)")
+            }
+            let sequence = Self.parsePointSequence(first)
+            if sequence.count == 2 {
+                tokens.removeFirst()
+                points = sequence
+            } else if sequence.count == 1 {
+                tokens.removeFirst()
+                guard let second = tokens.first, let point = parsePoint(second) else {
+                    throw SkydiveError.message("expected X,Y but got `\(tokens.first ?? "")`")
+                }
+                tokens.removeFirst()
+                points = [sequence[0], point]
+            } else {
+                throw SkydiveError.message("expected X1,Y1,X2,Y2 but got `\(first)`")
             }
         } else {
             guard tokens.count >= coordinateCount else {
@@ -160,12 +182,7 @@ enum DrawingCommandParser {
             for _ in 0..<coordinateCount {
                 let token = tokens.removeFirst()
                 let values = token.split(separator: ",").compactMap { Double($0) }
-                if kind == .line || kind == .arrow || kind == .rect || kind == .platter {
-                    guard values.count == 2 else {
-                        throw SkydiveError.message("expected X,Y but got `\(token)`")
-                    }
-                    points.append(CGPoint(x: values[0], y: values[1]))
-                } else if kind == .circle {
+                if kind == .circle {
                     guard values.count == 3 else {
                         throw SkydiveError.message("expected CX,CY,R but got `\(token)`")
                     }
@@ -365,6 +382,15 @@ enum DrawingCommandParser {
         return CGPoint(x: values[0], y: values[1])
     }
 
+    /// Parses "X,Y" or a packed "X1,Y1,X2,Y2,..." token into points.
+    private static func parsePointSequence(_ token: String) -> [CGPoint] {
+        let values = token.split(separator: ",").compactMap { Double($0) }
+        guard values.count >= 2, values.count % 2 == 0 else { return [] }
+        return stride(from: 0, to: values.count, by: 2).map {
+            CGPoint(x: values[$0], y: values[$0 + 1])
+        }
+    }
+
     private static func styleSize(_ style: String) -> CGFloat? {
         switch style {
         case "largetitle": return 34
@@ -400,16 +426,44 @@ final class OverlayController {
         createWindowIfNeeded()
     }
 
-    func updateMapping(_ newMapping: CoordinateMapping) {
+    private var mappedDisplayID: CGDirectDisplayID?
+
+    func updateMapping(_ newMapping: CoordinateMapping, displayID: CGDirectDisplayID) {
+        if let mappedDisplayID, mappedDisplayID != displayID {
+            clearAnnotations()
+            hideCursor()
+        }
+        mappedDisplayID = displayID
         mapping = newMapping
+        // The overlay window must live on the display the mapping refers to;
+        // otherwise annotations and the model cursor stay behind on the main
+        // display while the agent works on a secondary one.
+        if let window, let screen = Self.screen(forDisplayFrame: newMapping.displayFrame),
+           window.frame != screen.frame {
+            window.setFrame(screen.frame, display: true)
+        }
         overlayView?.mapping = newMapping
         overlayView?.needsDisplay = true
+    }
+
+    private static func screen(forDisplayFrame frame: CGRect) -> NSScreen? {
+        NSScreen.screens.first { screen in
+            guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return false }
+            return CGDisplayBounds(CGDirectDisplayID(number.uint32Value)) == frame
+        }
     }
 
     func showCursor(at screenPoint: CGPoint) {
         createWindowIfNeeded()
         hideCursorWorkItem?.cancel()
-        overlayView?.cursorPoint = screenPoint
+        // The executor reports global desktop points, but the view draws in
+        // window-local coordinates. On a secondary display (origin ≠ 0)
+        // the raw point lands outside the view and the cursor vanishes;
+        // annotations are unaffected because they use image coordinates.
+        overlayView?.cursorPoint = CGPoint(
+            x: screenPoint.x - mapping.displayFrame.minX,
+            y: screenPoint.y - mapping.displayFrame.minY
+        )
         overlayView?.needsDisplay = true
         let item = DispatchWorkItem { [weak self] in
             self?.overlayView?.cursorPoint = nil
@@ -659,17 +713,14 @@ private final class OverlayView: NSView {
         let originY = max(4, anchor.y - textSize.height - padY * 2)
         let box = CGRect(x: originX, y: originY, width: textSize.width + padX * 2, height: textSize.height + padY * 2)
         let path = CGPath(roundedRect: box, cornerWidth: min(14, box.height / 2), cornerHeight: min(14, box.height / 2), transform: nil)
-        ctx.saveGState()
-        // Undo the picture scale for AppKit text drawing, then place it in view coordinates.
-        ctx.translateBy(x: box.minX, y: box.minY)
-        ctx.scaleBy(x: 1 / scale, y: 1 / scale)
+        // Text, padding and background share the picture-to-view transform.
+        ctx.setFillColor(NSColor(calibratedWhite: 0.06, alpha: 0.90).cgColor)
+        ctx.addPath(path)
+        ctx.fillPath()
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: true)
-        NSColor(calibratedWhite: 0.06, alpha: 0.90).setFill()
-        NSBezierPath(roundedRect: NSRect(x: 0, y: 0, width: box.width * scale, height: box.height * scale), xRadius: min(14, box.height / 2) * scale, yRadius: min(14, box.height / 2) * scale).fill()
-        string.draw(at: NSPoint(x: padX * scale, y: padY * scale))
+        string.draw(at: NSPoint(x: box.minX + padX, y: box.minY + padY))
         NSGraphicsContext.restoreGraphicsState()
-        ctx.restoreGState()
         if annotation.fill != nil {
             ctx.setStrokeColor((annotation.fill ?? annotation.color).cgColor)
             ctx.setLineWidth(2)

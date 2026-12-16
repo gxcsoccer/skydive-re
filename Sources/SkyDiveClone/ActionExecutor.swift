@@ -3,13 +3,24 @@ import CoreGraphics
 import ApplicationServices
 
 /// Executes the batched actions returned by the Responses `computer` tool.
-final class ActionExecutor {
+/// Shared mutable state is guarded by `lock`; CGEvent posting is
+/// thread-safe, so the executor may be used from a worker queue.
+final class ActionExecutor: @unchecked Sendable {
     private let source = CGEventSource(stateID: .combinedSessionState)
     private let lock = NSLock()
     private var heldKeyCodes: [CGKeyCode: CGEventFlags] = [:]
     private var heldMouseButtons: Set<CGMouseButton> = []
     private var injecting = false
     private var lastInjectionAt = Date.distantPast
+    private var lastInjectionUptime: TimeInterval = 0
+
+    /// Marker written into every synthetic event we post (`"SKYD"`).
+    /// The takeover monitor used to rely on a 180 ms quiet window measured
+    /// at callback-delivery time; when the monitor queue lagged behind the
+    /// HID tap, our own `CMD+SPACE`/`type`/`ENTER` batches were misread as
+    /// physical user input and the task killed itself. A marker stored in
+    /// the event itself is immune to delivery lag.
+    static let syntheticMarker: Int64 = 0x534B_5944
 
     var onCursorMove: ((CGPoint) -> Void)?
     var onCursorHide: (() -> Void)?
@@ -28,7 +39,32 @@ final class ActionExecutor {
     func isLikelySyntheticEvent(now: Date = Date()) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        return injecting || now.timeIntervalSince(lastInjectionAt) < 0.18
+        return injecting || now.timeIntervalSince(lastInjectionAt) < 0.15
+    }
+
+    static func markSynthetic(_ event: CGEvent) {
+        event.setIntegerValueField(.eventSourceUserData, value: syntheticMarker)
+    }
+
+    static func isSynthetic(_ event: CGEvent?) -> Bool {
+        guard let event else { return false }
+        return event.getIntegerValueField(.eventSourceUserData) == syntheticMarker
+    }
+
+    /// Full check for the takeover monitor: true when this event is one of
+    /// ours. The marker is authoritative; the timestamp fallback is only a
+    /// narrow forward window (events whose marker may not survive
+    /// conversion). It must stay small and forward-only: a wide or
+    /// backward-looking window swallows real user input for up to a second
+    /// after every agent action — exactly when the user may grab control.
+    func isSyntheticEvent(cgEvent: CGEvent?, eventUptime: TimeInterval) -> Bool {
+        if Self.isSynthetic(cgEvent) { return true }
+        lock.lock()
+        defer { lock.unlock() }
+        if injecting { return true }
+        return lastInjectionUptime > 0
+            && eventUptime >= lastInjectionUptime
+            && eventUptime <= lastInjectionUptime + 0.15
     }
 
     func execute(
@@ -37,36 +73,49 @@ final class ActionExecutor {
         speed: ActionSpeed,
         token: CancellationToken,
         trace: (String) -> Void
-    ) throws {
-        guard ActionExecutor.isAccessibilityTrusted else {
-            throw SkydiveError.message(
-                "Accessibility permission is missing. Open System Settings → Privacy & Security → Accessibility and enable Skydive Clone."
-            )
+    ) throws -> Int {
+        // Validate before dispatch. A skipped action invalidates everything
+        // that was planned on top of it, so only a prefix can have run.
+        var checkedAccess = false
+        func requireAccess() throws {
+            if checkedAccess { return }
+            guard ActionExecutor.isAccessibilityTrusted else {
+                throw SkydiveError.message("Accessibility permission is missing. Open System Settings → Privacy & Security → Accessibility and enable Skydive Clone.")
+            }
+            checkedAccess = true
         }
         for (index, action) in actions.enumerated() {
             try token.check()
             let type = (action["type"] as? String ?? "").lowercased()
             trace("[\(index + 1)/\(actions.count)] \(ActionExecutor.summarize(action))")
+            func rejected() -> Int {
+                trace("Stopped at unsupported or incomplete action \(index + 1): \(type)")
+                return index
+            }
             switch type {
             case "screenshot":
                 continue
             case "wait":
                 let ms = firstNumber(in: action, keys: ["ms", "milliseconds", "duration_ms", "duration", "seconds"])
                 let value = (action["seconds"] != nil) ? (ms ?? 0.5) * 1000 : (ms ?? 500)
+                guard value.isFinite, value >= 0, value < Double(Int.max) else { return rejected() }
                 sleepMillisecondsSync(Int(value.rounded()), token: token)
             case "move":
-                guard let x = number(action["x"]), let y = number(action["y"]) else { continue }
+                guard let x = number(action["x"]), let y = number(action["y"]) else { return rejected() }
+                try requireAccess()
                 let point = mapping.toScreenPoint(x: CGFloat(x), y: CGFloat(y))
                 try moveSmooth(to: point, speed: speed, token: token)
             case "click":
-                guard let x = number(action["x"]), let y = number(action["y"]) else { continue }
+                guard let x = number(action["x"]), let y = number(action["y"]) else { return rejected() }
+                try requireAccess()
                 let point = mapping.toScreenPoint(x: CGFloat(x), y: CGFloat(y))
                 let button = mouseButton(action["button"] as? String ?? "left")
                 let flags = modifierFlags(action["keys"])
                 try moveSmooth(to: point, speed: speed, token: token)
                 click(at: point, button: button, flags: flags, count: 1, token: token)
             case "double_click":
-                guard let x = number(action["x"]), let y = number(action["y"]) else { continue }
+                guard let x = number(action["x"]), let y = number(action["y"]) else { return rejected() }
+                try requireAccess()
                 let point = mapping.toScreenPoint(x: CGFloat(x), y: CGFloat(y))
                 let button = mouseButton(action["button"] as? String ?? "left")
                 let flags = modifierFlags(action["keys"])
@@ -74,26 +123,31 @@ final class ActionExecutor {
                 click(at: point, button: button, flags: flags, count: 2, token: token)
             case "drag":
                 let points = parsePath(action["path"])
-                guard let first = points.first else { continue }
-                var screenPoints = points.map { mapping.toScreenPoint(x: CGFloat($0.0), y: CGFloat($0.1)) }
-                screenPoints[0] = mapping.toScreenPoint(x: CGFloat(first.0), y: CGFloat(first.1))
+                guard points.count >= 2, points.count == (action["path"] as? [Any])?.count else { return rejected() }
+                try requireAccess()
+                let screenPoints = points.map { mapping.toScreenPoint(x: CGFloat($0.0), y: CGFloat($0.1)) }
                 let button = mouseButton(action["button"] as? String ?? "left")
                 let flags = modifierFlags(action["keys"])
                 try drag(through: screenPoints, button: button, flags: flags, speed: speed, token: token)
             case "scroll":
-                if let x = number(action["x"]), let y = number(action["y"]) {
+                let scrollY = firstNumber(in: action, keys: ["scroll_y", "scrollY", "delta_y", "deltaY", "dy"]) ?? 0
+                let scrollX = firstNumber(in: action, keys: ["scroll_x", "scrollX", "delta_x", "deltaX", "dx"]) ?? 0
+                guard scrollX != 0 || scrollY != 0,
+                      max(abs(scrollX), abs(scrollY)) <= Double(Int32.max) else { return rejected() }
+                try requireAccess()
+                if action["x"] != nil || action["y"] != nil {
+                    guard let x = number(action["x"]), let y = number(action["y"]) else { return rejected() }
                     let point = mapping.toScreenPoint(x: CGFloat(x), y: CGFloat(y))
                     try moveSmooth(to: point, speed: speed, token: token)
                 }
-                let scrollY = firstNumber(in: action, keys: ["scroll_y", "scrollY", "delta_y", "deltaY", "dy"]) ?? 0
-                let scrollX = firstNumber(in: action, keys: ["scroll_x", "scrollX", "delta_x", "deltaX", "dx"]) ?? 0
                 scroll(deltaX: scrollX, deltaY: scrollY, token: token)
             case "keypress", "key":
                 let keys = stringArray(action["keys"])
                 guard let normalized = KeyboardMap.normalize(keys: keys) else {
                     trace("Unsupported key combination: \(keys)")
-                    continue
+                    return rejected()
                 }
+                try requireAccess()
                 pressModifierFlags(normalized.flags)
                 usleep(16_000)
                 sendKey(keyCode: normalized.keyCode, down: true, flags: normalized.flags)
@@ -102,13 +156,14 @@ final class ActionExecutor {
                 usleep(16_000)
                 releaseModifierFlags(normalized.flags)
             case "type":
-                if let text = action["text"] as? String, !text.isEmpty {
-                    typeText(text, token: token)
-                }
+                guard let text = action["text"] as? String, !text.isEmpty else { return rejected() }
+                try requireAccess()
+                typeText(text, token: token)
             default:
-                trace("Skipped unsupported action type: \(type)")
+                return rejected()
             }
         }
+        return actions.count
     }
 
     /// Releases every key or mouse button that might have been left down by a cancelled task.
@@ -337,14 +392,17 @@ final class ActionExecutor {
     }
 
     private func post(_ event: CGEvent) {
+        Self.markSynthetic(event)
         lock.lock()
         injecting = true
         lastInjectionAt = Date()
+        lastInjectionUptime = ProcessInfo.processInfo.systemUptime
         lock.unlock()
         event.post(tap: .cghidEventTap)
         lock.lock()
         injecting = false
         lastInjectionAt = Date()
+        lastInjectionUptime = ProcessInfo.processInfo.systemUptime
         lock.unlock()
     }
 
@@ -414,10 +472,10 @@ final class ActionExecutor {
     }
 
     private func number(_ raw: Any?) -> Double? {
-        if let value = raw as? Double { return value }
+        if let value = raw as? Double { return value.isFinite ? value : nil }
         if let value = raw as? Int { return Double(value) }
         if let value = raw as? NSNumber { return value.doubleValue }
-        if let value = raw as? String { return Double(value) }
+        if let text = raw as? String, let value = Double(text), value.isFinite { return value }
         return nil
     }
 

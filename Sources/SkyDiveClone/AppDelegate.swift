@@ -21,6 +21,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var eventMonitors: [Any] = []
     private var lastEscapeAt = Date.distantPast
     private var resizeScheduled = false
+    private var mouseTakeoverOrigin: CGPoint?
 
     init(config: Config, skipPermissionGuide: Bool) {
         self.config = config
@@ -51,6 +52,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         eventMonitors.removeAll()
         hotKeyManager.unregister()
+        controller?.realtimeVoice.disconnect()
         controller?.voice.stop()
     }
 
@@ -285,10 +287,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let localKey { eventMonitors.append(localKey) }
 
         let takeoverMask: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel, .keyDown]
-        let takeover = NSEvent.addGlobalMonitorForEvents(matching: takeoverMask) { [weak self] _ in
+        let takeover = NSEvent.addGlobalMonitorForEvents(matching: takeoverMask) { [weak self] event in
             guard let self else { return }
-            if !self.controller.isBusy { return }
-            if self.controller.executor.isLikelySyntheticEvent() { return }
+            if !self.controller.isBusy {
+                self.mouseTakeoverOrigin = nil
+                return
+            }
+            // Never mistake our own injected events for the user taking over.
+            if self.controller.executor.isSyntheticEvent(cgEvent: event.cgEvent, eventUptime: event.timestamp) { return }
+            // A stray few-pixel mouse drift right after submitting must not
+            // kill the task; require a deliberate move first.
+            if event.type == .mouseMoved {
+                let location = NSEvent.mouseLocation
+                if let origin = self.mouseTakeoverOrigin {
+                    if hypot(location.x - origin.x, location.y - origin.y) < 12 { return }
+                } else {
+                    self.mouseTakeoverOrigin = location
+                    return
+                }
+            }
             DispatchQueue.main.async {
                 if self.controller.isBusy {
                     self.controller.userTookControl()
@@ -338,7 +355,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let alert = NSAlert()
         alert.messageText = "Give Skydive Clone permission to see and control your Mac"
         alert.informativeText = """
-        Screen Recording lets the agent see the primary display.
+        Screen Recording lets the agent see your displays (all of them when SKYDIVE_MULTI_DISPLAY is on, which is the default).
         Accessibility lets it move the pointer, click, scroll, type, and detect your double-Escape stop gesture.
         Microphone is only needed if you want to talk to the agent.
 

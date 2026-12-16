@@ -9,8 +9,10 @@
 ## 已实现能力
 
 - **浮窗 Composer**：屏幕顶部居中悬浮，支持文字输入、`⌃Space` 全局唤起、隐藏/显示、复制、选择等标准编辑快捷键。
-- **语音输入**：麦克风能量 VAD 连续监听，说完一句自动切成 WAV 调 `gpt-4o-transcribe` 并提交；回复时可用系统 TTS 朗读（麦克风开启且 `SKYDIVE_SPEAK=1`）。
-- **看屏幕**：ScreenCaptureKit 抓取主显示器，按 1440px 宽、JPEG 质量 0.72 压缩；自动排除自身窗口。
+- **实时语音输入**：默认走公开 Realtime API 的流式转写——麦克风音频持续重采样为 24 kHz PCM16、经 WebSocket 送到 `/v1/realtime`（`gpt-realtime-mini`），服务器 VAD 切句，转写增量实时显示、整句完成即提交；连接失败自动回退本地 VAD 分段 + `gpt-4o-transcribe`（或 `SKYDIVE_VOICE_MODE=segment` 直接用分段）。回复时可用系统 TTS 朗读（麦克风开启且 `SKYDIVE_SPEAK=1`）。
+- **连续视频管线**：ScreenCaptureKit 的 `SCStream` 以 30 fps 持续捕获到 ring buffer，每轮直接取最新鲜帧（重复截图 p50 约 36 ms，一次性截图约 76 ms），并统计收到/取用/像素变化帧数（`--bench-capture` 输出）；15 秒空闲自动停流，异常时回退一次性截图。
+- **多显示器**：多屏时合成一张图给模型——活动屏大图在上、全部屏幕缩略图条在下（活动屏红框、缩略图按上到下左到右排序）；点缩略图即 peek 切换活动屏，动作只作用于大图区域；单屏仍走连续视频管线。
+- **看屏幕**：ScreenCaptureKit 抓取显示器，按 1440px 宽、JPEG 质量 0.72 压缩；自动排除自身窗口。
 - **操作电脑**：批量执行 `screenshot / click / double_click / drag / scroll / move / keypress / type / wait`，坐标自动从截图像素映射到桌面点。
 - **模型光标**：执行动作时在 Overlay 上绘制蓝色模型光标与光晕。
 - **屏幕标注**：自定义 `skydive_overlay` function tool，语法沿用逆向得到的 Skydive 绘图命令：`circle / line / arrow / rect / arc / polyline / label / platter / remove / clear`，支持颜色、样式、ID 更新。
@@ -52,9 +54,10 @@ swift build -c release
 ./.build/release/skydive --help
 
 ./.build/release/skydive --doctor --online          # 检查 Key、权限、显示器、API 模型
-./.build/release/skydive --selftest                # 14 项离线单测
+./.build/release/skydive --selftest                # 30 项离线单测
 ./.build/release/skydive --mock-e2e                # 真实 API + 合成桌面，成本约一次短任务
 ./.build/release/skydive --capture /tmp/screen.jpg # 抓主屏
+./.build/release/skydive --bench-capture 12        # 进程内连续截图延迟基准
 ./.build/release/skydive --task "打开 'Show pickup details' 并读出取件码" --max-steps 8 --speed fast
 ./.build/release/skydive --exec-actions '[{"type":"scroll","x":594,"y":570,"scroll_y":180}]'
 ./.build/release/skydive --transcribe /tmp/voice.wav
@@ -71,12 +74,16 @@ swift build -c release
 | `OPENAI_API_KEY` | 无 | 必填 |
 | `SKYDIVE_MODEL` | `gpt-6.1-terra` | 使用的模型 |
 | `SKYDIVE_REASONING` | `low` | reasoning effort |
-| `SKYDIVE_MAX_STEPS` | `24` | 单任务最大模型轮数 |
+| `SKYDIVE_MAX_STEPS` | `40` | 单次预算的模型轮数；GUI 中耗尽时会弹窗询问是否再续一个额度，CLI 中直接结束 |
 | `SKYDIVE_IMAGE_MAX_WIDTH` | `1440` | 截图最大宽度 |
 | `SKYDIVE_JPEG_QUALITY` | `0.72` | 截图 JPEG 质量 |
 | `SKYDIVE_ACTION_SPEED` | `balanced` | `deliberate` / `balanced` / `fast` |
-| `SKYDIVE_TRANSCRIBE_MODEL` | `gpt-4o-transcribe` | 语音转写模型 |
+| `SKYDIVE_TRANSCRIBE_MODEL` | `gpt-4o-transcribe` | 语音转写模型（分段模式与 Realtime 内嵌转写共用） |
+| `SKYDIVE_VOICE_MODE` | `realtime` | `realtime` 流式转写（失败自动回退）；`segment` 本地 VAD 分段转写 |
+| `SKYDIVE_REALTIME_MODEL` | `gpt-realtime-mini` | Realtime WebSocket 模型（主模型不可用于 Realtime） |
+| `SKYDIVE_MULTI_DISPLAY` | `1` | `1` 时截图包含全部连接的显示器（首次使用会在界面上提示）；`0` 只捕获主屏 |
 | `SKYDIVE_SPEAK` | `1` | 麦克风开启时是否朗读最终答复 |
+| `SKYDIVE_STREAM_CAPTURE` | `1` | `0` 时关闭 SCStream 持续捕获、回退一次性截图（A/B 对比用） |
 | `HTTPS_PROXY` / `SKYDIVE_PROXY` | 系统代理 | 显式代理覆盖；URLSession 默认会读取 macOS 系统代理 |
 | `SKYDIVE_ENV_FILE` | 自动查找 `.env` | `.env` 路径 |
 | `SKYDIVE_DEBUG` | 未开启 | `1` 时输出抓屏/请求阶段调试日志到 stderr |
@@ -92,6 +99,7 @@ Sources/SkyDiveClone/
   ScreenCaptureService.swift / RealDesktopDriver.swift                 ScreenCaptureKit 与驱动
   ActionExecutor.swift / KeyboardMap.swift                             鼠标键盘事件
   Overlay.swift / SpeechService.swift / VoiceInputService.swift        标注、TTS、VAD 与录音
+  RealtimeVoiceService.swift                                           Realtime WebSocket 流式转写（重采样/事件解析/回退）
   MockDesktopDriver.swift / CLI.swift                                  Mock E2E 与命令行
 Tests/FixtureApp.swift                                                 端到端测试目标 App
 Tests/Fixtures/                                                        Mock 桌面图片

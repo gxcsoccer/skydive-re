@@ -49,9 +49,18 @@ final class VoiceActivityDetector {
 
     private var preRoll: [[Float]] = []
     private var active = false
+
+    // Switch only between utterances. A segment begun during the handshake
+    // stays local through its final silence, even if the socket becomes ready.
+    func shouldStream(realtimeReady: Bool) -> Bool {
+        realtimeReady && !active
+    }
     private var segment: [Float] = []
     private var speechStartedAt: Double = 0
     private var lastSpeechAt: Double = 0
+    /// Speech span (caller's timestamp clock) of the most recently finished
+    /// segment: the utterance's identity, independent of its transcript.
+    private(set) var lastFinishedSpeechInterval: (startedAt: Double, endedAt: Double)?
 
     init(
         sampleRate: Double,
@@ -99,6 +108,7 @@ final class VoiceActivityDetector {
         let silence = timestamp - lastSpeechAt
         if (silence >= silenceDuration && duration >= minSpeechDuration) || duration >= maxSegmentDuration {
             let finished = segment
+            lastFinishedSpeechInterval = (startedAt: speechStartedAt, endedAt: lastSpeechAt)
             reset()
             return PCM16WAV.encode(samples: finished, sampleRate: Int(sampleRate))
         }
@@ -123,10 +133,18 @@ final class VoiceInputService {
     private var detector: VoiceActivityDetector?
     private var running = false
     private var paused = false
-    private var sampleRate: Double = 48000
+    private var realtimeReady = false
     private var hasTap = false
 
-    var onSegment: ((Data) -> Void)?
+    var onSegment: ((Data, Int, Date, Date) -> Void)?
+    private var nextSpeechID = 0
+
+    func resetSpeechState() {
+        processingQueue.sync { detector?.reset() }
+    }
+
+    /// Delivered on the processing queue, exclusively for realtime audio.
+    var onRawBuffer: ((AVAudioPCMBuffer) -> Void)?
     var onLevel: ((Float) -> Void)?
     var onStateChange: ((Bool) -> Void)?
     var onError: ((String) -> Void)?
@@ -145,14 +163,40 @@ final class VoiceInputService {
         }
     }
 
+    func setRealtimeReady(_ ready: Bool) {
+        processingQueue.async {
+            self.realtimeReady = ready
+            // Forget local pre-roll when switching an idle detector.
+            if self.detector?.shouldStream(realtimeReady: ready) == true {
+                self.detector?.reset()
+            }
+        }
+    }
+
+    /// Lock-guarded mirror of `paused` that the audio tap can check
+    /// synchronously (the real flag lives on the processing queue), so it
+    /// can skip copying buffers it would only throw away while paused.
+    private let pauseStateLock = NSLock()
+    private var pausedForTap = false
+    var isPausedForTap: Bool { pauseStateLock.withLock { pausedForTap } }
+
     func setPaused(_ value: Bool) {
+        pauseStateLock.withLock { pausedForTap = value }
         processingQueue.async {
             self.paused = value
             if value { self.detector?.reset() }
         }
     }
 
-    func start() async throws {
+    // Task/TTS pause belongs to the controller and survives tap replacement.
+    func prepareForTap(sampleRate: Double) {
+        processingQueue.sync {
+            detector = VoiceActivityDetector(sampleRate: sampleRate)
+            realtimeReady = false
+        }
+    }
+
+    @MainActor func start() async throws {
         if running { return }
         switch VoiceInputService.authorizationStatus {
         case .authorized:
@@ -166,21 +210,25 @@ final class VoiceInputService {
             throw SkydiveError.message("Microphone permission is missing. Enable Microphone for Skydive Clone in System Settings.")
         }
 
+        guard !running else { return }
         let input = engine.inputNode
         let format = input.inputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else {
             throw SkydiveError.message("No usable microphone input format was reported.")
         }
-        sampleRate = format.sampleRate
-        detector = VoiceActivityDetector(sampleRate: format.sampleRate)
+        prepareForTap(sampleRate: format.sampleRate)
         hasTap = true
         input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
             guard let self else { return }
             guard let channel = buffer.floatChannelData?[0] else { return }
             let count = Int(buffer.frameLength)
             guard count > 0 else { return }
+            guard !self.isPausedForTap else { return }
             let samples = Array(UnsafeBufferPointer(start: channel, count: count))
-            self.handle(samples: samples)
+            // Raw streaming dispatch happens inside handle(), behind the
+            // paused guard — never directly from the tap.
+            let rawCopy = Self.copiedBuffer(buffer)
+            self.handle(samples: samples, rawBuffer: rawCopy)
         }
         engine.prepare()
         do {
@@ -191,7 +239,6 @@ final class VoiceInputService {
             throw SkydiveError.message("Could not start microphone capture: \(error.localizedDescription)")
         }
         running = true
-        paused = false
         onStateChange?(true)
     }
 
@@ -205,22 +252,50 @@ final class VoiceInputService {
         running = false
         processingQueue.sync {
             self.detector?.reset()
-            self.paused = false
+            self.realtimeReady = false
         }
         onStateChange?(false)
     }
 
-    private func handle(samples: [Float]) {
+    /// Deep-copies a tap buffer (tap buffers are only valid during the
+    /// callback, but streaming consumers process them asynchronously).
+    private static func copiedBuffer(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        guard let copy = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: buffer.frameCapacity),
+              let source = buffer.floatChannelData, let target = copy.floatChannelData else { return nil }
+        copy.frameLength = buffer.frameLength
+        let count = Int(buffer.frameLength)
+        let channels = Int(buffer.format.channelCount)
+        for channel in 0..<channels {
+            target[channel].update(from: source[channel], count: count)
+        }
+        return copy
+    }
+
+    private func handle(samples: [Float], rawBuffer: AVAudioPCMBuffer?) {
         processingQueue.async {
+            // While paused (task running / speech output), microphone audio
+            // must reach neither the VAD nor the realtime socket — otherwise
+            // TTS playback is streamed as if it were the user speaking.
             if self.paused { return }
-            let now = ProcessInfo.processInfo.systemUptime
             let level = VoiceActivityDetector.rms(samples)
-            let wav = self.detector?.process(samples: samples, timestamp: now)
             if let levelCallback = self.onLevel {
                 DispatchQueue.main.async { levelCallback(min(1, level * 12)) }
             }
-            if let wav {
-                DispatchQueue.main.async { self.onSegment?(wav) }
+            guard let detector = self.detector else { return }
+            if detector.shouldStream(realtimeReady: self.realtimeReady) {
+                if let rawBuffer { self.onRawBuffer?(rawBuffer) }
+                return
+            }
+            if let wav = detector.process(samples: samples, timestamp: ProcessInfo.processInfo.systemUptime) {
+                // Convert the VAD's uptime-clock speech span to wall time.
+                let interval = self.detector?.lastFinishedSpeechInterval
+                let uptimeNow = ProcessInfo.processInfo.systemUptime
+                let deliveredAt = Date()
+                let speechEnd = interval.map { deliveredAt.addingTimeInterval(-(uptimeNow - $0.endedAt)) } ?? deliveredAt
+                let speechStart = interval.map { deliveredAt.addingTimeInterval(-(uptimeNow - $0.startedAt)) } ?? deliveredAt
+                self.nextSpeechID += 1
+                let speechID = self.nextSpeechID
+                DispatchQueue.main.async { self.onSegment?(wav, speechID, speechStart, speechEnd) }
             }
         }
     }

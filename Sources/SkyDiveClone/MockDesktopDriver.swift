@@ -16,8 +16,10 @@ final class MockDesktopDriver: DesktopDriver {
         openFrame = try MockDesktopDriver.loadFrame(path: openPath)
     }
 
-    func captureFrame() async throws -> CapturedFrame {
-        isOpen ? openFrame : closedFrame
+    func captureFrame(forceOneShot: Bool) async throws -> CapturedFrame {
+        let source = isOpen ? openFrame : closedFrame
+        return CapturedFrame(data: source.data, imageWidth: source.imageWidth, imageHeight: source.imageHeight,
+                             displayFrame: source.displayFrame, displayID: source.displayID, capturedAt: Date())
     }
 
     func executeActions(
@@ -25,7 +27,7 @@ final class MockDesktopDriver: DesktopDriver {
         mapping: CoordinateMapping,
         token: CancellationToken,
         trace: @escaping (String) -> Void
-    ) async throws {
+    ) async throws -> BatchResult {
         for action in actions {
             trace(ActionExecutor.summarize(action))
             executedActions.append(action)
@@ -39,6 +41,11 @@ final class MockDesktopDriver: DesktopDriver {
                 }
             }
         }
+        return BatchResult(executed: actions.count)
+    }
+
+    func openApp(name: String) async -> (ok: Bool, message: String) {
+        (true, "opened \(name) (mock)")
     }
 
     func applyOverlay(commands: [String]) async -> (applied: Int, errors: [String]) {

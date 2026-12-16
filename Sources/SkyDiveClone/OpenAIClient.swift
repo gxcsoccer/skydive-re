@@ -6,21 +6,13 @@ final class OpenAIClient {
 
     init(config: Config) {
         self.config = config
-        let configuration = URLSessionConfiguration.ephemeral
+        // `.default` (not `.ephemeral`) keeps a persistent connection pool, so
+        // consecutive Responses calls reuse the TLS connection through the proxy
+        // instead of paying a fresh handshake on every model round-trip.
+        let configuration = URLSessionFactory.configuration(proxyURL: config.proxyURL)
         configuration.timeoutIntervalForRequest = 180
         configuration.timeoutIntervalForResource = 300
         configuration.waitsForConnectivity = false
-        if let proxy = config.proxyURL, let parsed = URL(string: proxy), let host = parsed.host {
-            let port = parsed.port ?? (parsed.scheme == "https" ? 443 : 80)
-            configuration.connectionProxyDictionary = [
-                "HTTPEnable": 1,
-                "HTTPProxy": host,
-                "HTTPPort": port,
-                "HTTPSEnable": 1,
-                "HTTPSProxy": host,
-                "HTTPSPort": port
-            ]
-        }
         self.session = URLSession(configuration: configuration)
     }
 
@@ -53,6 +45,7 @@ final class OpenAIClient {
             "input": input
         ]
         let body = try JSONSerialization.data(withJSONObject: payload, options: [])
+        debugLog("responses: payload \(body.count) bytes")
         var request = URLRequest(url: endpoint("responses"))
         request.httpMethod = "POST"
         request.timeoutInterval = 180

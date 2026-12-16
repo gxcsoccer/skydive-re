@@ -1,7 +1,10 @@
 import Foundation
 import AVFoundation
 
-final class SpeechService: NSObject, AVSpeechSynthesizerDelegate {
+/// All use is funneled through the main actor / main queue (delegate
+/// callbacks hop to main), so the non-Sendable synthesizer never crosses
+/// threads unsynchronized.
+final class SpeechService: NSObject, AVSpeechSynthesizerDelegate, @unchecked Sendable {
     private let synthesizer = AVSpeechSynthesizer()
     private(set) var isSpeaking = false
     var onFinish: (() -> Void)?

@@ -76,7 +76,7 @@ func loadEnvFile(at url: URL) throws -> [String: String] {
 }
 
 /// A small thread-safe cancellation flag shared between the UI and worker threads.
-final class CancellationToken {
+final class CancellationToken: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
 
@@ -96,6 +96,28 @@ final class CancellationToken {
         if isCancelled {
             throw SkydiveError.message("cancelled")
         }
+    }
+}
+
+/// Builds `URLSessionConfiguration`s with the app's explicit proxy applied
+/// consistently. `OpenAIClient` (HTTPS) and `RealtimeVoiceService` (WSS)
+/// must both honor `SKYDIVE_PROXY` / `HTTPS_PROXY`; previously the realtime
+/// socket silently bypassed the proxy and failed in proxied environments.
+enum URLSessionFactory {
+    static func configuration(proxyURL: String?) -> URLSessionConfiguration {
+        let configuration = URLSessionConfiguration.default
+        if let proxyURL, let parsed = URL(string: proxyURL), let host = parsed.host {
+            let port = parsed.port ?? (parsed.scheme == "https" ? 443 : 80)
+            configuration.connectionProxyDictionary = [
+                "HTTPEnable": 1,
+                "HTTPProxy": host,
+                "HTTPPort": port,
+                "HTTPSEnable": 1,
+                "HTTPSProxy": host,
+                "HTTPSPort": port
+            ]
+        }
+        return configuration
     }
 }
 
