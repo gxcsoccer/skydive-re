@@ -73,36 +73,49 @@ final class ActionExecutor: @unchecked Sendable {
         speed: ActionSpeed,
         token: CancellationToken,
         trace: (String) -> Void
-    ) throws {
-        guard ActionExecutor.isAccessibilityTrusted else {
-            throw SkydiveError.message(
-                "Accessibility permission is missing. Open System Settings → Privacy & Security → Accessibility and enable Skydive Clone."
-            )
+    ) throws -> Int {
+        // Validate before dispatch. A skipped action invalidates everything
+        // that was planned on top of it, so only a prefix can have run.
+        var checkedAccess = false
+        func requireAccess() throws {
+            if checkedAccess { return }
+            guard ActionExecutor.isAccessibilityTrusted else {
+                throw SkydiveError.message("Accessibility permission is missing. Open System Settings → Privacy & Security → Accessibility and enable Skydive Clone.")
+            }
+            checkedAccess = true
         }
         for (index, action) in actions.enumerated() {
             try token.check()
             let type = (action["type"] as? String ?? "").lowercased()
             trace("[\(index + 1)/\(actions.count)] \(ActionExecutor.summarize(action))")
+            func rejected() -> Int {
+                trace("Stopped at unsupported or incomplete action \(index + 1): \(type)")
+                return index
+            }
             switch type {
             case "screenshot":
                 continue
             case "wait":
                 let ms = firstNumber(in: action, keys: ["ms", "milliseconds", "duration_ms", "duration", "seconds"])
                 let value = (action["seconds"] != nil) ? (ms ?? 0.5) * 1000 : (ms ?? 500)
+                guard value.isFinite, value >= 0, value < Double(Int.max) else { return rejected() }
                 sleepMillisecondsSync(Int(value.rounded()), token: token)
             case "move":
-                guard let x = number(action["x"]), let y = number(action["y"]) else { continue }
+                guard let x = number(action["x"]), let y = number(action["y"]) else { return rejected() }
+                try requireAccess()
                 let point = mapping.toScreenPoint(x: CGFloat(x), y: CGFloat(y))
                 try moveSmooth(to: point, speed: speed, token: token)
             case "click":
-                guard let x = number(action["x"]), let y = number(action["y"]) else { continue }
+                guard let x = number(action["x"]), let y = number(action["y"]) else { return rejected() }
+                try requireAccess()
                 let point = mapping.toScreenPoint(x: CGFloat(x), y: CGFloat(y))
                 let button = mouseButton(action["button"] as? String ?? "left")
                 let flags = modifierFlags(action["keys"])
                 try moveSmooth(to: point, speed: speed, token: token)
                 click(at: point, button: button, flags: flags, count: 1, token: token)
             case "double_click":
-                guard let x = number(action["x"]), let y = number(action["y"]) else { continue }
+                guard let x = number(action["x"]), let y = number(action["y"]) else { return rejected() }
+                try requireAccess()
                 let point = mapping.toScreenPoint(x: CGFloat(x), y: CGFloat(y))
                 let button = mouseButton(action["button"] as? String ?? "left")
                 let flags = modifierFlags(action["keys"])
@@ -110,26 +123,31 @@ final class ActionExecutor: @unchecked Sendable {
                 click(at: point, button: button, flags: flags, count: 2, token: token)
             case "drag":
                 let points = parsePath(action["path"])
-                guard let first = points.first else { continue }
-                var screenPoints = points.map { mapping.toScreenPoint(x: CGFloat($0.0), y: CGFloat($0.1)) }
-                screenPoints[0] = mapping.toScreenPoint(x: CGFloat(first.0), y: CGFloat(first.1))
+                guard points.count >= 2, points.count == (action["path"] as? [Any])?.count else { return rejected() }
+                try requireAccess()
+                let screenPoints = points.map { mapping.toScreenPoint(x: CGFloat($0.0), y: CGFloat($0.1)) }
                 let button = mouseButton(action["button"] as? String ?? "left")
                 let flags = modifierFlags(action["keys"])
                 try drag(through: screenPoints, button: button, flags: flags, speed: speed, token: token)
             case "scroll":
-                if let x = number(action["x"]), let y = number(action["y"]) {
+                let scrollY = firstNumber(in: action, keys: ["scroll_y", "scrollY", "delta_y", "deltaY", "dy"]) ?? 0
+                let scrollX = firstNumber(in: action, keys: ["scroll_x", "scrollX", "delta_x", "deltaX", "dx"]) ?? 0
+                guard scrollX != 0 || scrollY != 0,
+                      max(abs(scrollX), abs(scrollY)) <= Double(Int32.max) else { return rejected() }
+                try requireAccess()
+                if action["x"] != nil || action["y"] != nil {
+                    guard let x = number(action["x"]), let y = number(action["y"]) else { return rejected() }
                     let point = mapping.toScreenPoint(x: CGFloat(x), y: CGFloat(y))
                     try moveSmooth(to: point, speed: speed, token: token)
                 }
-                let scrollY = firstNumber(in: action, keys: ["scroll_y", "scrollY", "delta_y", "deltaY", "dy"]) ?? 0
-                let scrollX = firstNumber(in: action, keys: ["scroll_x", "scrollX", "delta_x", "deltaX", "dx"]) ?? 0
                 scroll(deltaX: scrollX, deltaY: scrollY, token: token)
             case "keypress", "key":
                 let keys = stringArray(action["keys"])
                 guard let normalized = KeyboardMap.normalize(keys: keys) else {
                     trace("Unsupported key combination: \(keys)")
-                    continue
+                    return rejected()
                 }
+                try requireAccess()
                 pressModifierFlags(normalized.flags)
                 usleep(16_000)
                 sendKey(keyCode: normalized.keyCode, down: true, flags: normalized.flags)
@@ -138,13 +156,14 @@ final class ActionExecutor: @unchecked Sendable {
                 usleep(16_000)
                 releaseModifierFlags(normalized.flags)
             case "type":
-                if let text = action["text"] as? String, !text.isEmpty {
-                    typeText(text, token: token)
-                }
+                guard let text = action["text"] as? String, !text.isEmpty else { return rejected() }
+                try requireAccess()
+                typeText(text, token: token)
             default:
-                trace("Skipped unsupported action type: \(type)")
+                return rejected()
             }
         }
+        return actions.count
     }
 
     /// Releases every key or mouse button that might have been left down by a cancelled task.
@@ -453,10 +472,10 @@ final class ActionExecutor: @unchecked Sendable {
     }
 
     private func number(_ raw: Any?) -> Double? {
-        if let value = raw as? Double { return value }
+        if let value = raw as? Double { return value.isFinite ? value : nil }
         if let value = raw as? Int { return Double(value) }
         if let value = raw as? NSNumber { return value.doubleValue }
-        if let value = raw as? String { return Double(value) }
+        if let text = raw as? String, let value = Double(text), value.isFinite { return value }
         return nil
     }
 

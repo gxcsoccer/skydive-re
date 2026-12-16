@@ -49,6 +49,12 @@ final class VoiceActivityDetector {
 
     private var preRoll: [[Float]] = []
     private var active = false
+
+    // Switch only between utterances. A segment begun during the handshake
+    // stays local through its final silence, even if the socket becomes ready.
+    func shouldStream(realtimeReady: Bool) -> Bool {
+        realtimeReady && !active
+    }
     private var segment: [Float] = []
     private var speechStartedAt: Double = 0
     private var lastSpeechAt: Double = 0
@@ -127,53 +133,17 @@ final class VoiceInputService {
     private var detector: VoiceActivityDetector?
     private var running = false
     private var paused = false
-    private var segmentsSuppressed = false
-    private var sampleRate: Double = 48000
+    private var realtimeReady = false
     private var hasTap = false
 
-    /// (wav, speechID, speechStart, speechEnd). The speechID is assigned
-    /// by this service's VAD — the one front-end both transcription
-    /// pipelines listen through — so it identifies the utterance on a
-    /// single (local) clock, whatever either transcription says.
     var onSegment: ((Data, Int, Date, Date) -> Void)?
-
-    /// Finished VAD speech intervals, oldest first. The realtime pipeline
-    /// matches its items against these to claim the same speechID.
-    private let speechLogLock = NSLock()
-    private var finishedSpeech: [(id: Int, start: Date, end: Date)] = []
-    private var realtimeMatchedSpeechIDs = Set<Int>()
     private var nextSpeechID = 0
 
-    /// Finds the VAD speech interval a realtime final belongs to: the
-    /// most recently ended, not-yet-matched interval that ended just
-    /// before the final arrived. Consumes the match.
-    func matchSpeechIntervalForRealtimeFinal(arrivingAt arrival: Date) -> Int? {
-        speechLogLock.withLock {
-            let candidate = finishedSpeech
-                .filter { $0.end <= arrival.addingTimeInterval(0.3)
-                    && arrival.timeIntervalSince($0.end) <= 10
-                    && !realtimeMatchedSpeechIDs.contains($0.id) }
-                .max { $0.end < $1.end }
-            if let candidate {
-                realtimeMatchedSpeechIDs.insert(candidate.id)
-            }
-            return candidate?.id
-        }
+    func resetSpeechState() {
+        processingQueue.sync { detector?.reset() }
     }
 
-    /// Discards any half-recorded utterance and forgets pre-reset speech,
-    /// so nothing recorded before a session reset can be delivered — or
-    /// matched — afterwards.
-    func resetSpeechState() {
-        processingQueue.async { self.detector?.reset() }
-        speechLogLock.withLock {
-            finishedSpeech.removeAll()
-            realtimeMatchedSpeechIDs.removeAll()
-        }
-    }
-    /// A copy of each raw microphone buffer (for streaming consumers such as
-    /// the Realtime transcription socket, which format-converts it). Fires on
-    /// the tap thread; the copy stays valid after the callback returns.
+    /// Delivered on the processing queue, exclusively for realtime audio.
     var onRawBuffer: ((AVAudioPCMBuffer) -> Void)?
     var onLevel: ((Float) -> Void)?
     var onStateChange: ((Bool) -> Void)?
@@ -193,14 +163,13 @@ final class VoiceInputService {
         }
     }
 
-    /// When suppressed, local VAD segments are not emitted (a streaming
-    /// transcriber is consuming `onRawBuffer` instead). Raw buffers keep flowing.
-    func setSegmentsSuppressed(_ value: Bool) {
+    func setRealtimeReady(_ ready: Bool) {
         processingQueue.async {
-            // The detector keeps running while suppressed: its speech
-            // intervals are the identity the realtime pipeline matches
-            // against. Only WAV emission is suppressed.
-            self.segmentsSuppressed = value
+            self.realtimeReady = ready
+            // Forget local pre-roll when switching an idle detector.
+            if self.detector?.shouldStream(realtimeReady: ready) == true {
+                self.detector?.reset()
+            }
         }
     }
 
@@ -209,7 +178,7 @@ final class VoiceInputService {
     /// can skip copying buffers it would only throw away while paused.
     private let pauseStateLock = NSLock()
     private var pausedForTap = false
-    private var isPausedForTap: Bool { pauseStateLock.withLock { pausedForTap } }
+    var isPausedForTap: Bool { pauseStateLock.withLock { pausedForTap } }
 
     func setPaused(_ value: Bool) {
         pauseStateLock.withLock { pausedForTap = value }
@@ -219,7 +188,15 @@ final class VoiceInputService {
         }
     }
 
-    func start() async throws {
+    // Task/TTS pause belongs to the controller and survives tap replacement.
+    func prepareForTap(sampleRate: Double) {
+        processingQueue.sync {
+            detector = VoiceActivityDetector(sampleRate: sampleRate)
+            realtimeReady = false
+        }
+    }
+
+    @MainActor func start() async throws {
         if running { return }
         switch VoiceInputService.authorizationStatus {
         case .authorized:
@@ -233,23 +210,24 @@ final class VoiceInputService {
             throw SkydiveError.message("Microphone permission is missing. Enable Microphone for Skydive Clone in System Settings.")
         }
 
+        guard !running else { return }
         let input = engine.inputNode
         let format = input.inputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else {
             throw SkydiveError.message("No usable microphone input format was reported.")
         }
-        sampleRate = format.sampleRate
-        detector = VoiceActivityDetector(sampleRate: format.sampleRate)
+        prepareForTap(sampleRate: format.sampleRate)
         hasTap = true
         input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
             guard let self else { return }
             guard let channel = buffer.floatChannelData?[0] else { return }
             let count = Int(buffer.frameLength)
             guard count > 0 else { return }
+            guard !self.isPausedForTap else { return }
             let samples = Array(UnsafeBufferPointer(start: channel, count: count))
             // Raw streaming dispatch happens inside handle(), behind the
             // paused guard — never directly from the tap.
-            let rawCopy = self.isPausedForTap ? nil : Self.copiedBuffer(buffer)
+            let rawCopy = Self.copiedBuffer(buffer)
             self.handle(samples: samples, rawBuffer: rawCopy)
         }
         engine.prepare()
@@ -261,8 +239,6 @@ final class VoiceInputService {
             throw SkydiveError.message("Could not start microphone capture: \(error.localizedDescription)")
         }
         running = true
-        paused = false
-        pauseStateLock.withLock { pausedForTap = false }
         onStateChange?(true)
     }
 
@@ -274,10 +250,9 @@ final class VoiceInputService {
         }
         engine.stop()
         running = false
-        pauseStateLock.withLock { pausedForTap = false }
         processingQueue.sync {
             self.detector?.reset()
-            self.paused = false
+            self.realtimeReady = false
         }
         onStateChange?(false)
     }
@@ -302,34 +277,25 @@ final class VoiceInputService {
             // must reach neither the VAD nor the realtime socket — otherwise
             // TTS playback is streamed as if it were the user speaking.
             if self.paused { return }
-            if let rawBuffer {
-                self.onRawBuffer?(rawBuffer)
-            }
-            let now = ProcessInfo.processInfo.systemUptime
             let level = VoiceActivityDetector.rms(samples)
-            // Always feed the detector (even while segment emission is
-            // suppressed for the realtime pipeline): every finished
-            // interval is logged as an identified utterance.
-            let wav = self.detector?.process(samples: samples, timestamp: now)
             if let levelCallback = self.onLevel {
                 DispatchQueue.main.async { levelCallback(min(1, level * 12)) }
             }
-            if let wav {
+            guard let detector = self.detector else { return }
+            if detector.shouldStream(realtimeReady: self.realtimeReady) {
+                if let rawBuffer { self.onRawBuffer?(rawBuffer) }
+                return
+            }
+            if let wav = detector.process(samples: samples, timestamp: ProcessInfo.processInfo.systemUptime) {
                 // Convert the VAD's uptime-clock speech span to wall time.
                 let interval = self.detector?.lastFinishedSpeechInterval
                 let uptimeNow = ProcessInfo.processInfo.systemUptime
                 let deliveredAt = Date()
                 let speechEnd = interval.map { deliveredAt.addingTimeInterval(-(uptimeNow - $0.endedAt)) } ?? deliveredAt
                 let speechStart = interval.map { deliveredAt.addingTimeInterval(-(uptimeNow - $0.startedAt)) } ?? deliveredAt
-                let speechID = self.speechLogLock.withLock { () -> Int in
-                    self.nextSpeechID += 1
-                    self.finishedSpeech.append((id: self.nextSpeechID, start: speechStart, end: speechEnd))
-                    self.finishedSpeech.removeAll { deliveredAt.timeIntervalSince($0.end) > 60 }
-                    return self.nextSpeechID
-                }
-                if !self.segmentsSuppressed {
-                    DispatchQueue.main.async { self.onSegment?(wav, speechID, speechStart, speechEnd) }
-                }
+                self.nextSpeechID += 1
+                let speechID = self.nextSpeechID
+                DispatchQueue.main.async { self.onSegment?(wav, speechID, speechStart, speechEnd) }
             }
         }
     }

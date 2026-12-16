@@ -56,7 +56,7 @@ final class RealDesktopDriver: DesktopDriver {
         }
     }
 
-    func captureFrame() async throws -> CapturedFrame {
+    func captureFrame(forceOneShot: Bool) async throws -> CapturedFrame {
         debugLog("driver.captureFrame start")
         // Multi-display path: composite of all displays when more than one is
         // attached. The count comes from CGGetActiveDisplayList (cheap), not
@@ -78,7 +78,7 @@ final class RealDesktopDriver: DesktopDriver {
             activeDisplayID = composite.compositeLayout?.activeDisplayID
             debugLog("driver.captureFrame composite \(frame.imageWidth)x\(frame.imageHeight) active=\(activeDisplayID ?? 0)")
         } else {
-            frame = try await captureService.capturePrimaryDisplay(maxWidth: imageMaxWidth, quality: jpegQuality)
+            frame = try await captureService.capturePrimaryDisplay(maxWidth: imageMaxWidth, quality: jpegQuality, forceOneShot: forceOneShot)
             lastLayout = nil
             debugLog("driver.captureFrame captured \(frame.imageWidth)x\(frame.imageHeight)")
         }
@@ -113,12 +113,10 @@ final class RealDesktopDriver: DesktopDriver {
     ) async throws -> Int {
         var effectiveActions = actions
         var effectiveMapping = mapping
+        var pendingPeek: CGDirectDisplayID?
         if let layout = lastLayout {
             let translated = Self.translate(actions, layout: layout)
-            if let peeked = translated.peekedDisplayID {
-                activeDisplayID = peeked
-                trace("peek: switching large view to display \(peeked)")
-            }
+            pendingPeek = translated.peekedDisplayID
             effectiveActions = translated.actions
             if layout.displays.indices.contains(layout.activeIndex) {
                 let info = layout.displays[layout.activeIndex]
@@ -128,16 +126,15 @@ final class RealDesktopDriver: DesktopDriver {
                     displayFrame: info.displayFrame
                 )
             }
-            if effectiveActions.isEmpty { return 0 }
         }
         let executor = self.executor
         let speed = self.speed
         let finalActions = effectiveActions
         let finalMapping = effectiveMapping
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+        let executed = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Int, Error>) in
             DispatchQueue.global(qos: .userInteractive).async {
                 do {
-                    try executor.execute(
+                    let executed = try executor.execute(
                         actions: finalActions,
                         mapping: finalMapping,
                         speed: speed,
@@ -145,13 +142,17 @@ final class RealDesktopDriver: DesktopDriver {
                     ) { line in
                         DispatchQueue.main.async { trace(line) }
                     }
-                    continuation.resume(returning: ())
+                    continuation.resume(returning: executed)
                 } catch {
                     continuation.resume(throwing: error)
                 }
             }
         }
-        return finalActions.count
+        if executed == finalActions.count, let pendingPeek {
+            activeDisplayID = pendingPeek
+            trace("peek: switching large view to display \(pendingPeek)")
+        }
+        return executed
     }
 
     /// Builds the composite screenshot: active display large, thumbnails of

@@ -108,7 +108,7 @@ final class ScreenCaptureService: NSObject, SCStreamDelegate {
     }
 
     /// Captures the primary display, excluding this app's own visible windows.
-    func capturePrimaryDisplay(maxWidth: Int, quality: Double) async throws -> CapturedFrame {
+    func capturePrimaryDisplay(maxWidth: Int, quality: Double, forceOneShot: Bool = false) async throws -> CapturedFrame {
         debugLog("capture: preflight check")
         guard CGPreflightScreenCaptureAccess() else {
             throw SkydiveError.message(
@@ -126,7 +126,7 @@ final class ScreenCaptureService: NSObject, SCStreamDelegate {
         let width = min(maxWidth, displayPixelWidth)
         let height = max(1, Int((Double(displayPixelHeight) * Double(width) / Double(displayPixelWidth)).rounded()))
 
-        if streamEnabled {
+        if streamEnabled && !forceOneShot {
             do {
                 return try await captureViaStream(
                     context: context, width: width, height: height, quality: quality

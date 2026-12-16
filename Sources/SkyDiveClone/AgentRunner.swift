@@ -1,8 +1,14 @@
 import Foundation
 import CoreGraphics
 
+protocol AgentResponses {
+    func responses(input: [[String: Any]], instructions: String, tools: [[String: Any]]) async throws -> [String: Any]
+}
+
+extension OpenAIClient: AgentResponses {}
+
 protocol DesktopDriver {
-    func captureFrame() async throws -> CapturedFrame
+    func captureFrame(forceOneShot: Bool) async throws -> CapturedFrame
     /// Executes a batch; returns how many actions actually ran (a display
     /// switch or a safety drop can cut a batch short).
     @discardableResult
@@ -44,11 +50,11 @@ struct AgentRunResult {
 }
 
 final class AgentRunner {
-    let client: OpenAIClient
+    let client: AgentResponses
     let config: Config
     let maxSteps: Int
 
-    init(client: OpenAIClient, config: Config, maxSteps: Int? = nil) {
+    init(client: AgentResponses, config: Config, maxSteps: Int? = nil) {
         self.client = client
         self.config = config
         self.maxSteps = maxSteps ?? config.maxSteps
@@ -72,11 +78,7 @@ final class AgentRunner {
         var deferredCallIDs = Set<String>()
         /// Calls whose batch was cut short (display switch, safety drop):
         /// history must not summarize these as fully executed either.
-        var partiallyExecutedCallIDs = Set<String>()
-        /// When the latest open_app invocation began; post-open frames are
-        /// judged against this, so a fast-opening app is not mistaken for
-        /// a stale screenshot.
-        var lastOpenInvokedAt: Date?
+        var executedPrefixes: [String: Int] = [:]
         var totalInput = 0
         var totalOutput = 0
         var finalText = ""
@@ -101,7 +103,7 @@ final class AgentRunner {
         debugLog("runner: capturing initial frame")
         var frame: CapturedFrame
         do {
-            frame = try await driver.captureFrame()
+            frame = try await driver.captureFrame(forceOneShot: false)
         } catch {
             throw error
         }
@@ -135,7 +137,7 @@ final class AgentRunner {
             callbacks.onStatus(.thinking)
             debugLog("runner: request \(requestCount) -> responses")
             let response = try await client.responses(
-                input: Self.wireInput(history, deferredCallIDs: deferredCallIDs, partiallyExecutedCallIDs: partiallyExecutedCallIDs),
+                input: Self.wireInput(history, deferredCallIDs: deferredCallIDs, executedPrefixes: executedPrefixes),
                 instructions: AgentTools.instructions,
                 tools: AgentTools.tools
             )
@@ -173,19 +175,20 @@ final class AgentRunner {
             // message between a function_call and another call/output pair
             // breaks the API's pairing rules.
             var followUps: [[String: Any]] = []
-            var openedAppThisTurn: String?
+            var replanReason: String?
+            var executionNotes: [String] = []
             for item in toolItems {
                 if token.isCancelled { return finish("", stopped: true) }
                 let type = item["type"] as? String ?? ""
                 if type == "computer_call" {
                     let callID = item["call_id"] as? String ?? ""
-                    // The model planned this call against the screen BEFORE
-                    // the app it just opened came to the front. Executing it
-                    // now would aim stale coordinates at the new app; return
-                    // the fresh screenshot and let the model re-plan.
-                    if let openedAppThisTurn, let current = lastFrame {
+                    // All calls in this response were planned from the same screen.
+                    // Keep call/output pairs, but never apply stale coordinates.
+                    if let replanReason, let current = lastFrame {
                         deferredCallIDs.insert(callID)
-                        callbacks.onAction("deferred computer_call: re-planning after opening \(openedAppThisTurn)")
+                        let note = "Skipped computer_call \(callID) after \(replanReason). Re-plan from the latest screenshot."
+                        callbacks.onAction(note)
+                        executionNotes.append(note)
                         history.append([
                             "type": "computer_call_output",
                             "call_id": callID,
@@ -229,8 +232,11 @@ final class AgentRunner {
                         callbacks.onAction(line)
                     }
                     if executedCount < actions.count {
-                        partiallyExecutedCallIDs.insert(callID)
-                        callbacks.onAction("note: only \(executedCount) of \(actions.count) actions ran (display switch or safety drop); the rest were discarded")
+                        executedPrefixes[callID] = executedCount
+                        replanReason = "a display switch or rejected action"
+                        let note = "Only the first \(executedCount) of \(actions.count) actions ran in \(callID). The rest were discarded. Re-plan from the latest screenshot."
+                        callbacks.onAction(note)
+                        executionNotes.append(note)
                     }
                     actionCount += executedCount
                     if token.isCancelled { return finish("", stopped: true) }
@@ -240,7 +246,7 @@ final class AgentRunner {
                     // wait here was pure dead time on every step.
                     await sleepMilliseconds(60)
                     if token.isCancelled { return finish("", stopped: true) }
-                    let nextFrame = try await driver.captureFrame()
+                    let nextFrame = try await driver.captureFrame(forceOneShot: false)
                     lastFrame = nextFrame
                     frame = nextFrame
                     callbacks.onFrame?(nextFrame)
@@ -263,18 +269,17 @@ final class AgentRunner {
                     let name = item["name"] as? String ?? ""
                     let argumentsString = item["arguments"] as? String ?? "{}"
                     var outputString = ""
-                    var openedAppName: String?
+                    var openedApp: (name: String, completedAt: Date)?
                     if name == "skydive_open_app" {
                         let parsed = (try? JSONSerialization.jsonObject(with: Data(argumentsString.utf8))) as? [String: Any]
                         let appName = (parsed?["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                         callbacks.onStatus(.acting("Opening \(appName)…"))
-                        lastOpenInvokedAt = Date()
                         let result = await driver.openApp(name: appName)
                         outputString = compactJSONString(["ok": result.ok, "message": result.message])
                         callbacks.onAction("open_app: \(appName) -> \(result.message)")
                         if result.ok {
-                            openedAppName = appName
-                            openedAppThisTurn = appName
+                            openedApp = (appName, Date())
+                            replanReason = "opening \(appName)"
                             // Give the app a moment to come to the front
                             // before the follow-up screenshot below is taken
                             // (a failed lookup needs no such wait).
@@ -308,23 +313,23 @@ final class AgentRunner {
                     // be captured at all, the model would keep planning
                     // against the pre-open screenshot while its clicks land
                     // on the newly opened app — stop instead of guessing.
-                    if let openedAppName {
+                    if let openedApp {
                         // The frame must provably postdate the opening: a
                         // capture that *succeeds* with a cached pre-open
                         // image is as dangerous as a failed one, because
                         // the next clicks would land on the opened app.
-                        let openedAt = lastOpenInvokedAt ?? Date()
                         var fresh: CapturedFrame?
                         for attempt in 0..<3 {
-                            if let candidate = try? await driver.captureFrame(),
-                               Self.isPostOpenFrame(candidate, openedAt: openedAt) {
+                            guard !token.isCancelled else { return finish("", stopped: true) }
+                            if let candidate = try? await driver.captureFrame(forceOneShot: true),
+                               Self.isPostOpenFrame(candidate, openedAt: openedApp.completedAt) {
                                 fresh = candidate
                                 break
                             }
                             if attempt < 2 { await sleepMilliseconds(300) }
                         }
                         guard let fresh else {
-                            return finish("Opened \(openedAppName), but no fresh screenshot of it could be captured, so I stopped before clicking anything.", stopped: true)
+                            return finish("Opened \(openedApp.name), but no fresh screenshot of it could be captured, so I stopped before clicking anything.", stopped: true)
                         }
                         lastFrame = fresh
                         frame = fresh
@@ -332,7 +337,7 @@ final class AgentRunner {
                         followUps.append([
                             "role": "user",
                             "content": [
-                                ["type": "input_text", "text": "Screenshot after opening \(openedAppName). Continue the task in this app."],
+                                ["type": "input_text", "text": "Screenshot after opening \(openedApp.name). Continue the task in this app."],
                                 ["type": "input_image", "image_url": fresh.dataURL, "detail": "original"]
                             ]
                         ])
@@ -340,6 +345,9 @@ final class AgentRunner {
                 }
             }
             history.append(contentsOf: followUps)
+            if !executionNotes.isEmpty {
+                history.append(["role": "user", "content": executionNotes.joined(separator: "\n")])
+            }
         }
 
             // Budget exhausted without a final answer: give the host a
@@ -360,9 +368,9 @@ final class AgentRunner {
     }
 
     /// A frame counts as post-open evidence only if it was captured after
-    /// the app finished opening (small tolerance for timestamp labeling).
+    /// the app finished opening.
     static func isPostOpenFrame(_ frame: CapturedFrame, openedAt: Date) -> Bool {
-        frame.capturedAt >= openedAt.addingTimeInterval(-0.25)
+        frame.capturedAt > openedAt
     }
 
     /// Builds the payload actually sent to the API from the full local history.
@@ -374,7 +382,7 @@ final class AgentRunner {
     /// `computer_call_output` pairs are collapsed into a one-line text summary
     /// of the actions that were executed. (Replacing a screenshot with a
     /// placeholder string is rejected by the API — the pair must go together.)
-    static func wireInput(_ history: [[String: Any]], keepScreenshots: Int = 2, deferredCallIDs: Set<String> = [], partiallyExecutedCallIDs: Set<String> = []) -> [[String: Any]] {
+    static func wireInput(_ history: [[String: Any]], keepScreenshots: Int = 2, deferredCallIDs: Set<String> = [], executedPrefixes: [String: Int] = [:]) -> [[String: Any]] {
         func isImageBearing(_ item: [String: Any]) -> Bool {
             if item["type"] as? String == "computer_call_output" { return true }
             if let content = item["content"] as? [[String: Any]] {
@@ -410,7 +418,7 @@ final class AgentRunner {
             let callID = item["call_id"] as? String ?? ""
             var actions = item["actions"] as? [[String: Any]] ?? []
             if actions.isEmpty, let single = item["action"] as? [String: Any] { actions = [single] }
-            summaries[callID] = actions.map { ActionExecutor.summarize($0) }.joined(separator: ", ")
+            summaries[callID] = actions.prefix(executedPrefixes[callID] ?? actions.count).map { ActionExecutor.summarize($0) }.joined(separator: ", ")
         }
         for index in dropped where history[index]["type"] as? String == "computer_call_output" {
             droppedCallIDs.insert(history[index]["call_id"] as? String ?? "")
@@ -428,8 +436,9 @@ final class AgentRunner {
                 let text: String
                 if deferredCallIDs.contains(callID) {
                     text = "[That step was NOT executed: the screen changed first, so it was skipped and re-planned from a fresh screenshot. Its screenshot is omitted; a newer screenshot follows.]"
-                } else if partiallyExecutedCallIDs.contains(callID) {
-                    text = "[Earlier step PARTIALLY executed: \(summaries[callID] ?? "actions"). The batch was cut short (display switch or safety drop) and the remaining actions were discarded. Its screenshot is omitted; a newer screenshot follows.]"
+                } else if let count = executedPrefixes[callID] {
+                    let ran = count == 0 ? "No actions ran" : "PARTIALLY executed: " + (summaries[callID] ?? "")
+                    text = "[Earlier step: \(ran). Remaining actions were discarded. A newer screenshot follows.]"
                 } else {
                     text = "[Earlier step executed: \(summaries[callID] ?? "screenshot"). Its screenshot is omitted; a newer screenshot follows.]"
                 }

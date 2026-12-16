@@ -16,8 +16,10 @@ final class MockDesktopDriver: DesktopDriver {
         openFrame = try MockDesktopDriver.loadFrame(path: openPath)
     }
 
-    func captureFrame() async throws -> CapturedFrame {
-        isOpen ? openFrame : closedFrame
+    func captureFrame(forceOneShot: Bool) async throws -> CapturedFrame {
+        let source = isOpen ? openFrame : closedFrame
+        return CapturedFrame(data: source.data, imageWidth: source.imageWidth, imageHeight: source.imageHeight,
+                             displayFrame: source.displayFrame, displayID: source.displayID, capturedAt: Date())
     }
 
     func executeActions(

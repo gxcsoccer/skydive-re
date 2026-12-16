@@ -57,7 +57,7 @@ enum CLI {
         }
         do {
             if arguments.contains("--selftest") {
-                return try runSelfTest()
+                return try await runSelfTest()
             }
             if arguments.contains("--doctor") {
                 return try await runDoctor(online: arguments.contains("--online"))
@@ -235,8 +235,11 @@ enum CLI {
         let executor = ActionExecutor()
         let token = CancellationToken()
         defer { executor.releaseAll() }
-        try executor.execute(actions: actions, mapping: frame.mapping, speed: speed, token: token) { line in
+        let executed = try executor.execute(actions: actions, mapping: frame.mapping, speed: speed, token: token) { line in
             print(line)
+        }
+        guard executed == actions.count else {
+            throw SkydiveError.message("Executed only \(executed) of \(actions.count) actions.")
         }
         return 0
     }
@@ -364,7 +367,7 @@ enum CLI {
 
     // MARK: - Self test
 
-    static func runSelfTest() throws -> Int32 {
+    static func runSelfTest() async throws -> Int32 {
         var passed = 0
         func check(_ condition: @autoclosure () -> Bool, _ name: String) throws {
             guard condition() else { throw SkydiveError.message("selftest failed: \(name)") }
@@ -481,7 +484,7 @@ enum CLI {
         // model as executed when history is pruned.
         let deferredHistory: [[String: Any]] = [
             ["role": "user", "content": [["type": "input_text", "text": "task"], ["type": "input_image", "image_url": "data:image/jpeg;base64,AAA", "detail": "original"]]],
-            ["type": "computer_call", "call_id": "c1", "actions": [["type": "click", "x": 1, "y": 2]]],
+            ["type": "computer_call", "call_id": "c1", "actions": [["type": "click", "x": 1, "y": 2], ["type": "type", "text": "discarded-tail"]]],
             ["type": "computer_call_output", "call_id": "c1", "output": ["type": "computer_screenshot", "image_url": "data:image/jpeg;base64,BBB", "detail": "original"]],
             ["type": "computer_call", "call_id": "c2", "actions": [["type": "click", "x": 3, "y": 4]]],
             ["type": "computer_call_output", "call_id": "c2", "output": ["type": "computer_screenshot", "image_url": "data:image/jpeg;base64,CCC", "detail": "original"]],
@@ -496,13 +499,26 @@ enum CLI {
         try check(deferredTexts.contains { $0.contains("NOT executed") }, "deferred call prunes to NOT executed summary")
         try check(!deferredTexts.contains { $0.contains("Earlier step executed: click") && $0.contains("1") }, "deferred call is never summarized as executed")
 
-        // Voice double-delivery (segment + realtime): both pipelines claim
-        // the VAD-assigned speechID, so the same speech submits only once
-        // whatever either transcript says; a spoken repeat is a new ID.
+        // A starts during the handshake and remains local until its silence.
+        // Only B can enter the socket, so a delayed realtime A cannot claim B.
+        let handoff = VoiceActivityDetector(sampleRate: 1000)
+        try check(!handoff.shouldStream(realtimeReady: false), "handshake audio stays local")
+        _ = handoff.process(samples: Array(repeating: 0.3, count: 500), timestamp: 1)
+        try check(!handoff.shouldStream(realtimeReady: true), "ready does not split local speech A")
+        let localA = handoff.process(samples: Array(repeating: 0, count: 900), timestamp: 1.9)
+        try check(localA != nil && handoff.shouldStream(realtimeReady: true), "only speech B goes to realtime")
+        try check(!handoff.shouldStream(realtimeReady: false), "disconnect restores local route")
+        let mic = VoiceInputService()
+        mic.setPaused(true)
+        mic.prepareForTap(sampleRate: 48000)
+        try check(mic.isPausedForTap, "opening the mic while busy preserves pause")
+        mic.setPaused(false)
+        try check(!mic.isPausedForTap, "task completion resumes audio")
+
         var ledger = SpeechClaimLedger()
         let t0 = Date()
         try check(ledger.claim("vad:7", now: t0), "claim ledger accepts first delivery of an utterance")
-        try check(!ledger.claim("vad:7", now: t0.addingTimeInterval(2)), "claim ledger drops the other pipeline's delivery of the same speech")
+        try check(!ledger.claim("vad:7", now: t0.addingTimeInterval(2)), "claim ledger drops a repeated delivery")
         try check(ledger.claim("vad:8", now: t0.addingTimeInterval(3)), "claim ledger accepts the next utterance (a deliberate repeat)")
         try check(ledger.claim("vad:7", now: t0.addingTimeInterval(120)), "claim ledger forgets old claims")
 
@@ -517,19 +533,81 @@ enum CLI {
         try check(truncated.actions.count == 1 && (truncated.actions.first?["type"] as? String) == "click", "batch stops at the first safety-dropped action")
 
         // Partially executed batches prune to a PARTIALLY summary.
-        let partialWire = AgentRunner.wireInput(deferredHistory, partiallyExecutedCallIDs: ["c1"])
+        let partialWire = AgentRunner.wireInput(deferredHistory, executedPrefixes: ["c1": 1])
         let partialTexts = partialWire.compactMap { item -> String? in
             guard let content = item["content"] as? [[String: Any]] else { return nil }
             return content.first?["text"] as? String
         }
         try check(partialTexts.contains { $0.contains("PARTIALLY executed") }, "partially executed call prunes to PARTIALLY summary")
 
+        try check(!partialTexts.contains { $0.contains("discarded-tail") }, "partial history excludes unexecuted actions")
+        let executor = ActionExecutor()
+        let invalid: [[String: Any]] = [
+            ["type": "click", "x": 1], ["type": "keypress", "keys": ["UNSUPPORTED_KEY"]],
+            ["type": "drag", "path": [[1, 2]]], ["type": "type"], ["type": "unknown"]
+        ]
+        for action in invalid {
+            let count = try executor.execute(actions: [["type": "screenshot"], action, ["type": "screenshot"]],
+                                             mapping: mapping, speed: .balanced, token: CancellationToken()) { _ in }
+            try check(count == 1, "execution stops and counts only the valid prefix before " + (action["type"] as? String ?? ""))
+        }
+
         // A post-open screenshot only counts if it postdates the opening.
         let openTime = Date()
-        let staleFrame = CapturedFrame(data: Data(), imageWidth: 10, imageHeight: 10, displayFrame: .zero, displayID: 1, capturedAt: openTime.addingTimeInterval(-60))
+        let staleFrame = CapturedFrame(data: Data(), imageWidth: 10, imageHeight: 10, displayFrame: .zero, displayID: 1, capturedAt: openTime.addingTimeInterval(-0.1))
         let freshFrame = CapturedFrame(data: Data(), imageWidth: 10, imageHeight: 10, displayFrame: .zero, displayID: 1, capturedAt: openTime.addingTimeInterval(0.4))
         try check(!AgentRunner.isPostOpenFrame(staleFrame, openedAt: openTime), "cached pre-open frame is rejected after open_app")
         try check(AgentRunner.isPostOpenFrame(freshFrame, openedAt: openTime), "frame captured after opening is accepted")
+
+        // Drive the real runner with multiple tool calls in one response.
+        final class Scenario: AgentResponses, DesktopDriver {
+            var calls = 0
+            var captures: [Bool] = []
+            var inputs: [[[String: Any]]] = []
+            var opening = false
+            var duringOpen = Date.distantPast
+            func responses(input: [[String: Any]], instructions: String, tools: [[String: Any]]) async throws -> [String: Any] {
+                inputs.append(input)
+                guard inputs.count == 1 else { return ["output_text": "done"] }
+                let first: [String: Any] = opening
+                    ? ["type": "function_call", "name": "skydive_open_app", "call_id": "a", "arguments": #"{"name":"App"}"#]
+                    : ["type": "computer_call", "call_id": "a", "actions": [["type": "click", "x": 10, "y": 900]]]
+                let second: [String: Any] = ["type": "computer_call", "call_id": "b", "actions": [["type": "click", "x": 10, "y": 20]]]
+                return ["output": [first, second]]
+            }
+            func captureFrame(forceOneShot: Bool) async throws -> CapturedFrame {
+                captures.append(forceOneShot)
+                return CapturedFrame(data: Data(), imageWidth: 100, imageHeight: 100, displayFrame: .zero,
+                                     displayID: 1, capturedAt: opening && captures.count == 2 ? duringOpen : Date())
+            }
+            func executeActions(_ actions: [[String: Any]], mapping: CoordinateMapping, token: CancellationToken,
+                                trace: @escaping (String) -> Void) async throws -> Int {
+                calls += 1
+                return 0
+            }
+            func applyOverlay(commands: [String]) async -> (applied: Int, errors: [String]) { (0, []) }
+            func openApp(name: String) async -> (ok: Bool, message: String) {
+                duringOpen = Date()
+                await sleepMilliseconds(5)
+                return (true, "opened")
+            }
+        }
+        for opening in [false, true] {
+            let scenario = Scenario()
+            scenario.opening = opening
+            let runner = AgentRunner(client: scenario, config: try Config.load(requireKey: false), maxSteps: 2)
+            let result = try await runner.run(instruction: "test", context: [], driver: scenario,
+                                              token: CancellationToken(), callbacks: AgentCallbacks())
+            try check(!result.stopped && scenario.calls == (opening ? 0 : 1) && result.actionsExecuted == 0,
+                      opening ? "open defers stale click" : "peek defers later calls in the same response")
+            if opening {
+                try check(scenario.captures == [false, true, true], "open bypasses stream and rejects during-launch frame")
+            }
+            let reply = scenario.inputs.last ?? []
+            try check(reply.contains { $0["type"] as? String == "computer_call_output" && $0["call_id"] as? String == "b" }
+                      && reply.contains { ($0["content"] as? String)?.contains("Skipped computer_call b") == true },
+                      "deferred call has an output and immediate re-plan notice")
+        }
 
         // Composite builder over synthetic frames (multi-display path)
         func syntheticFrame(id: CGDirectDisplayID, frame: CGRect, red: CGFloat) -> CapturedFrame? {

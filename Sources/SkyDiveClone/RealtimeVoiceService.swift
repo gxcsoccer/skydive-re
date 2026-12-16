@@ -309,14 +309,10 @@ final class RealtimeVoiceService {
         }
     }
 
-    /// Feed one microphone buffer. Safe to call from any queue; conversion,
-    /// batching and ordering happen on the service queue. Audio arriving
-    /// while the handshake is still in flight is buffered (bounded) and
-    /// flushed on ready, so speaking the moment the mic opens no longer
-    /// loses the first utterance.
+    /// Handshake audio belongs to local VAD. Never replay it on this socket.
     func sendBuffer(_ buffer: AVAudioPCMBuffer) {
         queue.async {
-            guard self.task != nil, !self.failed, !self.closingIntentionally else { return }
+            guard self.ready, self.task != nil, !self.failed, !self.closingIntentionally else { return }
             if let pcm = self.convertLocked(buffer) {
                 self.enqueueLocked(pcm)
             }
@@ -372,9 +368,7 @@ final class RealtimeVoiceService {
         }
         // Bound the backlog: if the network stalls, drop the oldest audio
         // rather than growing memory and transcribing stale speech later.
-        // 150 frames ≈ 15 s covers the 8 s handshake watchdog with margin,
-        // so a slow connection no longer eats the beginning of the first
-        // utterance (≈720 KB of PCM worst case).
+        // At most 15 s of unsent PCM (about 720 KB).
         while queuedFrames.count > 150 {
             queuedFrames.removeFirst()
         }

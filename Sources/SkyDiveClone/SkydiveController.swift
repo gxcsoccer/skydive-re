@@ -3,12 +3,7 @@ import AppKit
 import Combine
 import CoreGraphics
 
-/// Records which utterances have already been submitted, by identity.
-/// Both transcription pipelines listen through the same local VAD, which
-/// numbers every utterance (speechID); a delivery — from either pipeline
-/// — claims that number, and the second delivery of the same speech is
-/// dropped whatever its transcript says. Deliberately repeated commands
-/// are new utterances with new numbers, so they always pass.
+/// Drop duplicate deliveries within each transcription path.
 struct SpeechClaimLedger {
     private var claims: [String: Date] = [:]
 
@@ -132,12 +127,12 @@ final class SkydiveController: ObservableObject {
         }
         realtimeVoice.onReady = { [weak self] in
             Task { @MainActor in
-                guard let self, self.voice.isRunning else { return }
+                guard let self, self.voice.isRunning, self.realtimeVoice.isReady else { return }
                 self.realtimeActive = true
                 // Only now suppress local VAD segments: until the socket is
                 // actually ready, the segment pipeline stays live so speech
                 // during the handshake is not swallowed by either path.
-                self.voice.setSegmentsSuppressed(true)
+                self.voice.setRealtimeReady(true)
                 self.logger.log("voice_realtime_ready", ["model": self.config.realtimeModel])
                 if !self.isBusy && !self.isSpeakingOutput {
                     self.status = .listening
@@ -173,15 +168,7 @@ final class SkydiveController: ObservableObject {
                     if self.isHearingStatus { self.status = self.voice.isRunning ? .listening : .idle }
                     return
                 }
-                // Claim the utterance's identity: the VAD interval this
-                // item matches (same number the segment pipeline uses), or
-                // the item itself when no local interval matches.
-                let claimKey: String
-                if let speechID = self.voice.matchSpeechIntervalForRealtimeFinal(arrivingAt: Date()) {
-                    claimKey = "vad:\(speechID)"
-                } else {
-                    claimKey = "rt:\(key)"
-                }
+                let claimKey = "rt:\(key)"
                 if !self.handleVoiceTranscript(text, source: "realtime", claimKey: claimKey, speechStart: speechStart), self.isHearingStatus {
                     self.status = self.voice.isRunning ? .listening : .idle
                 }
@@ -201,7 +188,7 @@ final class SkydiveController: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 self.realtimeActive = false
-                self.voice.setSegmentsSuppressed(false)
+                self.voice.setRealtimeReady(false)
                 self.logger.log("voice_realtime_fallback", ["message": message])
                 if self.voice.isRunning {
                     self.permissionWarning = "Realtime voice unavailable (\(message)); using segment transcription instead."
@@ -411,7 +398,7 @@ final class SkydiveController: ObservableObject {
             bumpVoiceEpoch()
             realtimeVoice.disconnect()
             realtimeActive = false
-            voice.setSegmentsSuppressed(false)
+            voice.setRealtimeReady(false)
             voice.stop()
             isMicrophoneOn = false
             if status == .listening || isHearingStatus { status = .idle }
@@ -465,7 +452,9 @@ final class SkydiveController: ObservableObject {
         // connection so an in-flight server item dies with its socket
         // instead of completing into the new session.
         voice.resetSpeechState()
-        if realtimeActive {
+        if voice.isRunning && config.voiceMode == "realtime" {
+            realtimeActive = false
+            voice.setRealtimeReady(false)
             realtimeVoice.disconnect()
             realtimeVoice.connect(config: config)
         }
@@ -525,11 +514,8 @@ final class SkydiveController: ObservableObject {
             logger.log("voice_transcript_dropped", ["reason": "stale_epoch", "source": source])
             return false
         }
-        // One utterance, one submission — decided by identity, not by
-        // wording or clocks: whichever pipeline delivers the utterance
-        // first claims it; the other pipeline's copy is dropped.
         guard speechClaims.claim(claimKey) else {
-            logger.log("voice_transcript_dropped", ["reason": "same_utterance_other_pipeline", "source": source])
+            logger.log("voice_transcript_dropped", ["reason": "duplicate_delivery", "source": source])
             return false
         }
         guard !isBusy, !isSpeakingOutput else { return false }
