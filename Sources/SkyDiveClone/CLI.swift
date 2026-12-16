@@ -533,7 +533,7 @@ enum CLI {
         try check(truncated.actions.count == 1 && (truncated.actions.first?["type"] as? String) == "click", "batch stops at the first safety-dropped action")
 
         // Partially executed batches prune to a PARTIALLY summary.
-        let partialWire = AgentRunner.wireInput(deferredHistory, executedPrefixes: ["c1": 1])
+        let partialWire = AgentRunner.wireInput(deferredHistory, executedPrefixes: ["c1": BatchResult(executed: 1)])
         let partialTexts = partialWire.compactMap { item -> String? in
             guard let content = item["content"] as? [[String: Any]] else { return nil }
             return content.first?["text"] as? String
@@ -565,6 +565,7 @@ enum CLI {
             var captures: [Bool] = []
             var inputs: [[[String: Any]]] = []
             var opening = false
+            var includeSecond = true
             var duringOpen = Date.distantPast
             func responses(input: [[String: Any]], instructions: String, tools: [[String: Any]]) async throws -> [String: Any] {
                 inputs.append(input)
@@ -573,7 +574,7 @@ enum CLI {
                     ? ["type": "function_call", "name": "skydive_open_app", "call_id": "a", "arguments": #"{"name":"App"}"#]
                     : ["type": "computer_call", "call_id": "a", "actions": [["type": "click", "x": 10, "y": 900]]]
                 let second: [String: Any] = ["type": "computer_call", "call_id": "b", "actions": [["type": "click", "x": 10, "y": 20]]]
-                return ["output": [first, second]]
+                return ["output": includeSecond ? [first, second] : [first]]
             }
             func captureFrame(forceOneShot: Bool) async throws -> CapturedFrame {
                 captures.append(forceOneShot)
@@ -581,9 +582,9 @@ enum CLI {
                                      displayID: 1, capturedAt: opening && captures.count == 2 ? duringOpen : Date())
             }
             func executeActions(_ actions: [[String: Any]], mapping: CoordinateMapping, token: CancellationToken,
-                                trace: @escaping (String) -> Void) async throws -> Int {
+                                trace: @escaping (String) -> Void) async throws -> BatchResult {
                 calls += 1
-                return 0
+                return BatchResult(executed: 0, peeked: true)
             }
             func applyOverlay(commands: [String]) async -> (applied: Int, errors: [String]) { (0, []) }
             func openApp(name: String) async -> (ok: Bool, message: String) {
@@ -604,10 +605,35 @@ enum CLI {
                 try check(scenario.captures == [false, true, true], "open bypasses stream and rejects during-launch frame")
             }
             let reply = scenario.inputs.last ?? []
+            if opening {
+                let images = reply.compactMap { $0["content"] as? [[String: Any]] }.flatMap { $0 }
+                try check(!images.contains { $0["type"] as? String == "input_image" },
+                          "post-open screenshot travels only in the deferred computer output")
+            } else {
+                let notes = reply.compactMap { $0["content"] as? String }.joined()
+                try check(notes.contains("Previewed") && !notes.contains("first 0"), "peek is acknowledged as a preview")
+            }
             try check(reply.contains { $0["type"] as? String == "computer_call_output" && $0["call_id"] as? String == "b" }
                       && reply.contains { ($0["content"] as? String)?.contains("Skipped computer_call b") == true },
                       "deferred call has an output and immediate re-plan notice")
         }
+
+        let openOnly = Scenario()
+        openOnly.opening = true
+        openOnly.includeSecond = false
+        let configForRunner = try Config.load(requireKey: false)
+        let openRunner = AgentRunner(client: openOnly, config: configForRunner, maxSteps: 2)
+        let opened = try await openRunner.run(instruction: "open", context: [], driver: openOnly,
+                                              token: CancellationToken(), callbacks: AgentCallbacks())
+        let openImages = (openOnly.inputs.last ?? []).compactMap { $0["content"] as? [[String: Any]] }.flatMap { $0 }
+        try check(opened.completed && openImages.filter { $0["type"] as? String == "input_image" }.count == 1,
+                  "standalone open retains its new screenshot")
+        let limited = Scenario()
+        let budgetRunner = AgentRunner(client: limited, config: configForRunner, maxSteps: 1)
+        let stopped = try await budgetRunner.run(instruction: "stop", context: [], driver: limited,
+                                                 token: CancellationToken(), callbacks: AgentCallbacks(onStepLimitReached: { _ in false }))
+        try check(stopped.stepLimitReached && !stopped.completed && !stopped.finalText.isEmpty,
+                  "declining more steps suppresses completion and speech despite a nonempty reply")
 
         // Composite builder over synthetic frames (multi-display path)
         func syntheticFrame(id: CGDirectDisplayID, frame: CGRect, red: CGFloat) -> CapturedFrame? {
@@ -620,6 +646,8 @@ enum CLI {
         if let f1 = syntheticFrame(id: 1, frame: CGRect(x: 0, y: 0, width: 800, height: 600), red: 0.9),
            let f2 = syntheticFrame(id: 2, frame: CGRect(x: 800, y: 0, width: 800, height: 600), red: 0.2),
            let composite = RealDesktopDriver.makeComposite(frames: [f1, f2], activeDisplayID: 2) {
+            let low = RealDesktopDriver.makeComposite(frames: [f1, f2], activeDisplayID: 2, quality: 0.2)
+            try check(low != nil && low?.data != composite.data, "composite JPEG honors quality")
             try check(composite.imageWidth == 400 && composite.imageHeight > 300 && composite.compositeLayout != nil, "composite builder produces laid-out frame")
             try check(composite.compositeLayout?.activeDisplayID == 2, "composite builder honors requested display without mouse tracking")
         }

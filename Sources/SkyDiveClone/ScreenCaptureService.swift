@@ -133,7 +133,6 @@ final class ScreenCaptureService: NSObject, SCStreamDelegate {
                 )
             } catch {
                 debugLog("capture: stream path failed (\(error.localizedDescription)); falling back to one-shot")
-                stopStream()
             }
         }
         let config = SCStreamConfiguration()
@@ -256,38 +255,26 @@ final class ScreenCaptureService: NSObject, SCStreamDelegate {
     }
 
     private func captureViaStream(context: CachedContext, width: Int, height: Int, quality: Double) async throws -> CapturedFrame {
-        try await ensureStream(context: context, width: width, height: height)
-        // Prefer a frame produced after this call began, so actions that
-        // were just executed are actually reflected in the screenshot.
+        // Startup may deliver the only frame of a static desktop before
+        // startCapture completes. Count that frame as fresh for this request.
         let requestedAt = Date()
-        let deadline = requestedAt.addingTimeInterval(0.6)
-        var image: CGImage?
-        while Date() < deadline {
-            let fresh = streamLock.withLock { () -> CGImage? in
-                latestStreamImageAt >= requestedAt.addingTimeInterval(-0.01) ? latestStreamImage : nil
+        let owner = try await ensureStream(context: context, width: width, height: height)
+        defer { scheduleStreamIdleStop(for: owner) }
+        let deadline = Date().addingTimeInterval(0.6)
+        var sample: (CGImage, Date)?
+        while true {
+            sample = try streamLock.withLock {
+                guard stream === owner, !streamFailed else {
+                    throw SkydiveError.message("capture stream retired")
+                }
+                return latestStreamImage.map { ($0, latestStreamImageAt) }
             }
-            if let fresh { image = fresh; break }
+            if let sample, sample.1 >= requestedAt.addingTimeInterval(-0.01) { break }
+            if Date() >= deadline { break } // unchanged screen: reuse this stream's last frame
             try await Task.sleep(nanoseconds: 8_000_000)
         }
-        var frameAt = Date.distantPast
-        if image == nil {
-            // A static screen produces no new stream frames (identical
-            // pixels); serve the latest one — but only while the stream is
-            // healthy. A failed stream must throw so the caller falls back
-            // to a one-shot capture instead of acting on a stale frame
-            // dressed up with a fresh timestamp.
-            let cached = streamLock.withLock { () -> (image: CGImage?, at: Date, failed: Bool) in
-                (latestStreamImage, latestStreamImageAt, streamFailed)
-            }
-            if cached.failed {
-                throw SkydiveError.message("capture stream failed; falling back to one-shot")
-            }
-            image = cached.image
-            frameAt = cached.at
-        } else {
-            frameAt = streamLock.withLock { latestStreamImageAt }
-        }
-        guard let image else {
+        guard let (image, frameAt) = sample else {
+            stopStream(ifCurrent: owner)
             throw SkydiveError.message("stream produced no frame in time")
         }
         let hash = Self.frameHash(image)
@@ -301,7 +288,6 @@ final class ScreenCaptureService: NSObject, SCStreamDelegate {
         guard let jpeg = ScreenCaptureService.jpegData(from: image, quality: quality) else {
             throw SkydiveError.message("Could not encode the streamed capture as JPEG.")
         }
-        scheduleStreamIdleStop()
         return CapturedFrame(
             data: jpeg,
             imageWidth: image.width,
@@ -312,12 +298,12 @@ final class ScreenCaptureService: NSObject, SCStreamDelegate {
         )
     }
 
-    private func ensureStream(context: CachedContext, width: Int, height: Int) async throws {
-        let needsRestart = streamLock.withLock {
-            streamFailed || stream == nil || streamSize?.width != width || streamSize?.height != height
-                || streamDisplayID != context.displayID
-        }
-        if !needsRestart { return }
+    private func ensureStream(context: CachedContext, width: Int, height: Int) async throws -> SCStream {
+        if let current = streamLock.withLock({ () -> SCStream? in
+            guard !streamFailed, streamSize?.width == width, streamSize?.height == height,
+                  streamDisplayID == context.displayID else { return nil }
+            return stream
+        }) { return current }
         stopStream()
 
         let config = SCStreamConfiguration()
@@ -349,26 +335,34 @@ final class ScreenCaptureService: NSObject, SCStreamDelegate {
         } catch {
             throw SkydiveError.message("could not add stream output: \(error.localizedDescription)")
         }
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            newStream.startCapture { error in
-                if let error {
-                    continuation.resume(throwing: SkydiveError.message("stream start failed: \(error.localizedDescription)"))
-                } else {
-                    continuation.resume(returning: ())
-                }
-            }
-        }
-        streamLock.withLock {
+        // Publish both identities before callbacks can arrive. Never reinstall
+        // the stream after awaiting startup: it may already have been retired.
+        try streamLock.withLock {
+            guard stream == nil else { throw SkydiveError.message("another capture stream started") }
+            streamFailed = false
             stream = newStream
             streamOutput = output
             streamSize = (width, height)
             streamDisplayID = context.displayID
         }
+        do {
+            try await newStream.startCapture()
+        } catch {
+            stopStream(ifCurrent: newStream)
+            throw SkydiveError.message("stream start failed: \(error.localizedDescription)")
+        }
         debugLog("capture: SCStream started \(width)x\(height)")
+        return newStream
     }
 
-    private func stopStream() {
+    private func stopStream(ifCurrent expected: SCStream? = nil) {
         streamLock.lock()
+        if let expected, stream !== expected {
+            streamLock.unlock()
+            return
+        }
+        idleStopItem?.cancel()
+        idleStopItem = nil
         let running = stream
         stream = nil
         streamOutput = nil
@@ -383,16 +377,17 @@ final class ScreenCaptureService: NSObject, SCStreamDelegate {
 
     /// The stream only needs to live while a task is actively capturing;
     /// stop it after 15 s without a capture to avoid idle CPU/battery cost.
-    private func scheduleStreamIdleStop() {
+    private func scheduleStreamIdleStop(for owner: SCStream) {
         streamLock.lock()
+        guard stream === owner else { streamLock.unlock(); return }
         lastStreamCaptureAt = Date()
         idleStopItem?.cancel()
-        let item = DispatchWorkItem { [weak self] in
-            guard let self else { return }
+        let item = DispatchWorkItem { [weak self, weak owner] in
+            guard let self, let owner else { return }
             self.streamLock.lock()
             let idle = Date().timeIntervalSince(self.lastStreamCaptureAt)
             self.streamLock.unlock()
-            if idle >= 15 { self.stopStream() }
+            if idle >= 15 { self.stopStream(ifCurrent: owner) }
         }
         idleStopItem = item
         streamLock.unlock()

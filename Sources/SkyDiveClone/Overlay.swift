@@ -426,7 +426,14 @@ final class OverlayController {
         createWindowIfNeeded()
     }
 
-    func updateMapping(_ newMapping: CoordinateMapping) {
+    private var mappedDisplayID: CGDirectDisplayID?
+
+    func updateMapping(_ newMapping: CoordinateMapping, displayID: CGDirectDisplayID) {
+        if let mappedDisplayID, mappedDisplayID != displayID {
+            clearAnnotations()
+            hideCursor()
+        }
+        mappedDisplayID = displayID
         mapping = newMapping
         // The overlay window must live on the display the mapping refers to;
         // otherwise annotations and the model cursor stay behind on the main
@@ -706,17 +713,14 @@ private final class OverlayView: NSView {
         let originY = max(4, anchor.y - textSize.height - padY * 2)
         let box = CGRect(x: originX, y: originY, width: textSize.width + padX * 2, height: textSize.height + padY * 2)
         let path = CGPath(roundedRect: box, cornerWidth: min(14, box.height / 2), cornerHeight: min(14, box.height / 2), transform: nil)
-        ctx.saveGState()
-        // Undo the picture scale for AppKit text drawing, then place it in view coordinates.
-        ctx.translateBy(x: box.minX, y: box.minY)
-        ctx.scaleBy(x: 1 / scale, y: 1 / scale)
+        // Text, padding and background share the picture-to-view transform.
+        ctx.setFillColor(NSColor(calibratedWhite: 0.06, alpha: 0.90).cgColor)
+        ctx.addPath(path)
+        ctx.fillPath()
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: true)
-        NSColor(calibratedWhite: 0.06, alpha: 0.90).setFill()
-        NSBezierPath(roundedRect: NSRect(x: 0, y: 0, width: box.width * scale, height: box.height * scale), xRadius: min(14, box.height / 2) * scale, yRadius: min(14, box.height / 2) * scale).fill()
-        string.draw(at: NSPoint(x: padX * scale, y: padY * scale))
+        string.draw(at: NSPoint(x: box.minX + padX, y: box.minY + padY))
         NSGraphicsContext.restoreGraphicsState()
-        ctx.restoreGState()
         if annotation.fill != nil {
             ctx.setStrokeColor((annotation.fill ?? annotation.color).cgColor)
             ctx.setLineWidth(2)

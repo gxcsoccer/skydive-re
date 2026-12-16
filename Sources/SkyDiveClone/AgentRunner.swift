@@ -7,17 +7,26 @@ protocol AgentResponses {
 
 extension OpenAIClient: AgentResponses {}
 
+struct BatchResult {
+    let executed: Int
+    let peeked: Bool
+
+    init(executed: Int, peeked: Bool = false) {
+        self.executed = executed
+        self.peeked = peeked
+    }
+}
+
 protocol DesktopDriver {
     func captureFrame(forceOneShot: Bool) async throws -> CapturedFrame
-    /// Executes a batch; returns how many actions actually ran (a display
-    /// switch or a safety drop can cut a batch short).
+    /// A thumbnail peek changes the view without injecting desktop input.
     @discardableResult
     func executeActions(
         _ actions: [[String: Any]],
         mapping: CoordinateMapping,
         token: CancellationToken,
         trace: @escaping (String) -> Void
-    ) async throws -> Int
+    ) async throws -> BatchResult
     func applyOverlay(commands: [String]) async -> (applied: Int, errors: [String])
     func openApp(name: String) async -> (ok: Bool, message: String)
 }
@@ -46,6 +55,7 @@ struct AgentRunResult {
     /// True when the run ended because the step budget ran out (and the
     /// user, if asked, chose to stop there) — not a successful finish.
     let stepLimitReached: Bool
+    var completed: Bool { !stopped && !stepLimitReached }
     let lastFrame: CapturedFrame?
 }
 
@@ -78,7 +88,7 @@ final class AgentRunner {
         var deferredCallIDs = Set<String>()
         /// Calls whose batch was cut short (display switch, safety drop):
         /// history must not summarize these as fully executed either.
-        var executedPrefixes: [String: Int] = [:]
+        var executedPrefixes: [String: BatchResult] = [:]
         var totalInput = 0
         var totalOutput = 0
         var finalText = ""
@@ -174,7 +184,7 @@ final class AgentRunner {
             // only after every call output of this turn: interleaving a user
             // message between a function_call and another call/output pair
             // breaks the API's pairing rules.
-            var followUps: [[String: Any]] = []
+            var postOpen: (name: String, image: CapturedFrame?)?
             var replanReason: String?
             var executionNotes: [String] = []
             for item in toolItems {
@@ -186,6 +196,8 @@ final class AgentRunner {
                     // Keep call/output pairs, but never apply stale coordinates.
                     if let replanReason, let current = lastFrame {
                         deferredCallIDs.insert(callID)
+                        // This output already carries the latest post-open image.
+                        postOpen?.image = nil
                         let note = "Skipped computer_call \(callID) after \(replanReason). Re-plan from the latest screenshot."
                         callbacks.onAction(note)
                         executionNotes.append(note)
@@ -228,17 +240,24 @@ final class AgentRunner {
                     }
                     callbacks.onStatus(.acting(summary))
                     let mapping = (lastFrame ?? frame).mapping
-                    let executedCount = try await driver.executeActions(actions, mapping: mapping, token: token) { line in
+                    let batch = try await driver.executeActions(actions, mapping: mapping, token: token) { line in
                         callbacks.onAction(line)
                     }
-                    if executedCount < actions.count {
-                        executedPrefixes[callID] = executedCount
-                        replanReason = "a display switch or rejected action"
-                        let note = "Only the first \(executedCount) of \(actions.count) actions ran in \(callID). The rest were discarded. Re-plan from the latest screenshot."
+                    if batch.executed < actions.count {
+                        executedPrefixes[callID] = batch
+                        replanReason = batch.peeked ? "a thumbnail peek" : "a rejected action"
+                        let note: String
+                        if batch.peeked {
+                            let remaining = actions.count - batch.executed - 1
+                            let skipped = remaining > 0 ? " Skipped the last \(remaining) actions." : ""
+                            note = "Previewed the selected display in \(callID) without clicking the desktop.\(skipped) Re-plan from the latest screenshot."
+                        } else {
+                            note = "Only the first \(batch.executed) of \(actions.count) actions ran in \(callID). The rest were discarded. Re-plan from the latest screenshot."
+                        }
                         callbacks.onAction(note)
                         executionNotes.append(note)
                     }
-                    actionCount += executedCount
+                    actionCount += batch.executed
                     if token.isCancelled { return finish("", stopped: true) }
 
                     // Brief settle only: ScreenCaptureKit enumeration already
@@ -334,17 +353,17 @@ final class AgentRunner {
                         lastFrame = fresh
                         frame = fresh
                         callbacks.onFrame?(fresh)
-                        followUps.append([
-                            "role": "user",
-                            "content": [
-                                ["type": "input_text", "text": "Screenshot after opening \(openedApp.name). Continue the task in this app."],
-                                ["type": "input_image", "image_url": fresh.dataURL, "detail": "original"]
-                            ]
-                        ])
+                        postOpen = (openedApp.name, fresh)
                     }
                 }
             }
-            history.append(contentsOf: followUps)
+            if let postOpen {
+                var content = [["type": "input_text", "text": "Opened \(postOpen.name). Continue from the latest screenshot."]]
+                if let image = postOpen.image {
+                    content.append(["type": "input_image", "image_url": image.dataURL, "detail": "original"])
+                }
+                history.append(["role": "user", "content": content])
+            }
             if !executionNotes.isEmpty {
                 history.append(["role": "user", "content": executionNotes.joined(separator: "\n")])
             }
@@ -382,7 +401,7 @@ final class AgentRunner {
     /// `computer_call_output` pairs are collapsed into a one-line text summary
     /// of the actions that were executed. (Replacing a screenshot with a
     /// placeholder string is rejected by the API — the pair must go together.)
-    static func wireInput(_ history: [[String: Any]], keepScreenshots: Int = 2, deferredCallIDs: Set<String> = [], executedPrefixes: [String: Int] = [:]) -> [[String: Any]] {
+    static func wireInput(_ history: [[String: Any]], keepScreenshots: Int = 2, deferredCallIDs: Set<String> = [], executedPrefixes: [String: BatchResult] = [:]) -> [[String: Any]] {
         func isImageBearing(_ item: [String: Any]) -> Bool {
             if item["type"] as? String == "computer_call_output" { return true }
             if let content = item["content"] as? [[String: Any]] {
@@ -409,6 +428,13 @@ final class AgentRunner {
         if userImageIndices.count > 1 {
             dropped.formUnion(userImageIndices.dropLast())
         }
+        // A deferred output supersedes the user screenshot from before the
+        // display change. Do not bring that older image back into the payload.
+        if let lastDeferred = history.lastIndex(where: {
+            $0["type"] as? String == "computer_call_output" && deferredCallIDs.contains($0["call_id"] as? String ?? "")
+        }) {
+            dropped.formUnion(userImageIndices.filter { $0 < lastDeferred })
+        }
         guard !dropped.isEmpty else { return history }
 
         // Precompute which computer_calls lose their output, and how to summarize them.
@@ -418,7 +444,7 @@ final class AgentRunner {
             let callID = item["call_id"] as? String ?? ""
             var actions = item["actions"] as? [[String: Any]] ?? []
             if actions.isEmpty, let single = item["action"] as? [String: Any] { actions = [single] }
-            summaries[callID] = actions.prefix(executedPrefixes[callID] ?? actions.count).map { ActionExecutor.summarize($0) }.joined(separator: ", ")
+            summaries[callID] = actions.prefix(executedPrefixes[callID]?.executed ?? actions.count).map { ActionExecutor.summarize($0) }.joined(separator: ", ")
         }
         for index in dropped where history[index]["type"] as? String == "computer_call_output" {
             droppedCallIDs.insert(history[index]["call_id"] as? String ?? "")
@@ -436,8 +462,11 @@ final class AgentRunner {
                 let text: String
                 if deferredCallIDs.contains(callID) {
                     text = "[That step was NOT executed: the screen changed first, so it was skipped and re-planned from a fresh screenshot. Its screenshot is omitted; a newer screenshot follows.]"
-                } else if let count = executedPrefixes[callID] {
-                    let ran = count == 0 ? "No actions ran" : "PARTIALLY executed: " + (summaries[callID] ?? "")
+                } else if let batch = executedPrefixes[callID], batch.peeked {
+                    let prior = batch.executed > 0 ? "Executed \(summaries[callID] ?? ""), then " : ""
+                    text = "[Earlier step: \(prior)previewed a display via its thumbnail. No further actions ran.]"
+                } else if let batch = executedPrefixes[callID] {
+                    let ran = batch.executed == 0 ? "No actions ran" : "PARTIALLY executed: " + (summaries[callID] ?? "")
                     text = "[Earlier step: \(ran). Remaining actions were discarded. A newer screenshot follows.]"
                 } else {
                     text = "[Earlier step executed: \(summaries[callID] ?? "screenshot"). Its screenshot is omitted; a newer screenshot follows.]"

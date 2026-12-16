@@ -15,11 +15,16 @@ if [ "$NEED_BUILD" = "1" ]; then
     "$ROOT/scripts/build-app.sh"
 fi
 
+# An explicit launch override must win even if .env enables all displays.
+launch_multi_display="${SKYDIVE_MULTI_DISPLAY:-}"
 if [ -f "$ROOT/.env" ]; then
     set -a
     # shellcheck disable=SC1091
     source "$ROOT/.env"
     set +a
+fi
+if [ -n "$launch_multi_display" ]; then
+    SKYDIVE_MULTI_DISPLAY="$launch_multi_display"
 fi
 
 if [ -z "${OPENAI_API_KEY:-}" ]; then
@@ -31,7 +36,7 @@ ENV_ARGS=(--env "SKYDIVE_ENV_FILE=$ROOT/.env" --env "OPENAI_API_KEY=$OPENAI_API_
 for name in SKYDIVE_MODEL SKYDIVE_REASONING SKYDIVE_MAX_STEPS SKYDIVE_IMAGE_MAX_WIDTH \
             SKYDIVE_JPEG_QUALITY SKYDIVE_ACTION_SPEED SKYDIVE_TRANSCRIBE_MODEL \
             SKYDIVE_SPEAK SKYDIVE_PROXY HTTPS_PROXY https_proxy \
-            SKYDIVE_VOICE_MODE SKYDIVE_REALTIME_MODEL SKYDIVE_STREAM_CAPTURE \
+            SKYDIVE_VOICE_MODE SKYDIVE_REALTIME_MODEL SKYDIVE_STREAM_CAPTURE SKYDIVE_MULTI_DISPLAY \
             SKYDIVE_BASE_URL OPENAI_BASE_URL SKYDIVE_DEBUG SKYDIVE_SIGN_IDENTITY; do
     value="${!name:-}"
     if [ -n "$value" ]; then

@@ -197,15 +197,15 @@ struct PCMFrameBatcher {
 /// caller can fall back to segment transcription.
 final class RealtimeVoiceService {
     private static let untrackedItemKey = "__untracked__"
-    var onReady: (() -> Void)?
-    var onSpeechStarted: ((String?) -> Void)?
-    var onPartial: ((String, String?) -> Void)?
+    var onReady: (@MainActor () -> Void)?
+    var onSpeechStarted: (@MainActor (String?) -> Void)?
+    var onPartial: (@MainActor (String, String?) -> Void)?
     /// (transcript, itemID, speechStart, speechEnd) — the item id and the
     /// speech interval give the utterance a stable identity, independent
     /// of what text the transcription produced.
-    var onFinal: ((String, String?, Date, Date) -> Void)?
-    var onTranscriptionFailed: ((String, String?) -> Void)?
-    var onFailure: ((String) -> Void)?
+    var onFinal: (@MainActor (String, String?, Date, Date) -> Void)?
+    var onTranscriptionFailed: (@MainActor (String, String?) -> Void)?
+    var onFailure: (@MainActor (String) -> Void)?
 
     private var task: URLSessionWebSocketTask?
     private var session: URLSession?
@@ -522,7 +522,11 @@ final class RealtimeVoiceService {
         notify { self.onFailure?(message) }
     }
 
-    private func notify(_ block: @escaping () -> Void) {
-        DispatchQueue.main.async(execute: block)
+    private func notify(_ block: @escaping @MainActor () -> Void) {
+        let generation = connectionGeneration
+        DispatchQueue.main.async {
+            guard self.queue.sync(execute: { self.connectionGeneration == generation }) else { return }
+            block()
+        }
     }
 }

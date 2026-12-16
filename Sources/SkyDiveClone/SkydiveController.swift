@@ -126,75 +126,63 @@ final class SkydiveController: ObservableObject {
             self?.realtimeVoice.sendBuffer(buffer)
         }
         realtimeVoice.onReady = { [weak self] in
-            Task { @MainActor in
-                guard let self, self.voice.isRunning, self.realtimeVoice.isReady else { return }
-                self.realtimeActive = true
-                // Only now suppress local VAD segments: until the socket is
-                // actually ready, the segment pipeline stays live so speech
-                // during the handshake is not swallowed by either path.
-                self.voice.setRealtimeReady(true)
-                self.logger.log("voice_realtime_ready", ["model": self.config.realtimeModel])
-                if !self.isBusy && !self.isSpeakingOutput {
-                    self.status = .listening
-                }
+            guard let self, self.voice.isRunning, self.realtimeVoice.isReady else { return }
+            self.realtimeActive = true
+            // Only now suppress local VAD segments: until the socket is
+            // actually ready, the segment pipeline stays live so speech
+            // during the handshake is not swallowed by either path.
+            self.voice.setRealtimeReady(true)
+            self.logger.log("voice_realtime_ready", ["model": self.config.realtimeModel])
+            if !self.isBusy && !self.isSpeakingOutput {
+                self.status = .listening
             }
         }
         realtimeVoice.onSpeechStarted = { [weak self] itemID in
-            Task { @MainActor in
-                guard let self else { return }
-                // Each utterance gets its own epoch stamp, keyed by its
-                // conversation item id, at the moment its speech starts.
-                self.realtimeUtteranceEpochs[itemID ?? Self.untrackedUtteranceKey] = self.voiceEpoch
-            }
+            guard let self else { return }
+            // Each utterance gets its own epoch stamp, keyed by its
+            // conversation item id, at the moment its speech starts.
+            self.realtimeUtteranceEpochs[itemID ?? Self.untrackedUtteranceKey] = self.voiceEpoch
         }
         realtimeVoice.onPartial = { [weak self] partial, _ in
-            Task { @MainActor in
-                guard let self, self.realtimeActive, self.voice.isRunning,
-                      !self.isBusy, !self.isSpeakingOutput else { return }
-                self.status = .hearing(partial)
-            }
+            guard let self, self.realtimeActive, self.voice.isRunning,
+                  !self.isBusy, !self.isSpeakingOutput else { return }
+            self.status = .hearing(partial)
         }
         realtimeVoice.onFinal = { [weak self] text, itemID, speechStart, speechEnd in
-            Task { @MainActor in
-                guard let self else { return }
-                // Only the utterance's own stamp counts. An unknown or
-                // old-epoch item (its speech started before the last reset
-                // or mic toggle) is stale — no matter what else is in
-                // flight, it can never borrow a newer utterance's stamp.
-                let key = itemID ?? Self.untrackedUtteranceKey
-                let utteranceEpoch = self.realtimeUtteranceEpochs.removeValue(forKey: key)
-                guard let utteranceEpoch, utteranceEpoch == self.voiceEpoch else {
-                    self.logger.log("voice_transcript_dropped", ["reason": "stale_epoch", "source": "realtime"])
-                    if self.isHearingStatus { self.status = self.voice.isRunning ? .listening : .idle }
-                    return
-                }
-                let claimKey = "rt:\(key)"
-                if !self.handleVoiceTranscript(text, source: "realtime", claimKey: claimKey, speechStart: speechStart), self.isHearingStatus {
-                    self.status = self.voice.isRunning ? .listening : .idle
-                }
+            guard let self else { return }
+            // Only the utterance's own stamp counts. An unknown or
+            // old-epoch item (its speech started before the last reset
+            // or mic toggle) is stale — no matter what else is in
+            // flight, it can never borrow a newer utterance's stamp.
+            let key = itemID ?? Self.untrackedUtteranceKey
+            let utteranceEpoch = self.realtimeUtteranceEpochs.removeValue(forKey: key)
+            guard let utteranceEpoch, utteranceEpoch == self.voiceEpoch else {
+                self.logger.log("voice_transcript_dropped", ["reason": "stale_epoch", "source": "realtime"])
+                if self.isHearingStatus { self.status = self.voice.isRunning ? .listening : .idle }
+                return
+            }
+            let claimKey = "rt:\(key)"
+            if !self.handleVoiceTranscript(text, source: "realtime", claimKey: claimKey, speechStart: speechStart), self.isHearingStatus {
+                self.status = self.voice.isRunning ? .listening : .idle
             }
         }
         realtimeVoice.onTranscriptionFailed = { [weak self] message, itemID in
-            Task { @MainActor in
-                guard let self else { return }
-                self.realtimeUtteranceEpochs[itemID ?? Self.untrackedUtteranceKey] = nil
-                self.logger.log("voice_transcription_failed", ["message": message])
-                if self.isHearingStatus, self.voice.isRunning, !self.isBusy {
-                    self.status = .listening
-                }
+            guard let self else { return }
+            self.realtimeUtteranceEpochs[itemID ?? Self.untrackedUtteranceKey] = nil
+            self.logger.log("voice_transcription_failed", ["message": message])
+            if self.isHearingStatus, self.voice.isRunning, !self.isBusy {
+                self.status = .listening
             }
         }
         realtimeVoice.onFailure = { [weak self] message in
-            Task { @MainActor in
-                guard let self else { return }
-                self.realtimeActive = false
-                self.voice.setRealtimeReady(false)
-                self.logger.log("voice_realtime_fallback", ["message": message])
-                if self.voice.isRunning {
-                    self.permissionWarning = "Realtime voice unavailable (\(message)); using segment transcription instead."
-                    if !self.isBusy && !self.isSpeakingOutput {
-                        self.status = .listening
-                    }
+            guard let self else { return }
+            self.realtimeActive = false
+            self.voice.setRealtimeReady(false)
+            self.logger.log("voice_realtime_fallback", ["message": message])
+            if self.voice.isRunning {
+                self.permissionWarning = "Realtime voice unavailable (\(message)); using segment transcription instead."
+                if !self.isBusy && !self.isSpeakingOutput {
+                    self.status = .listening
                 }
             }
         }
@@ -401,7 +389,7 @@ final class SkydiveController: ObservableObject {
             voice.setRealtimeReady(false)
             voice.stop()
             isMicrophoneOn = false
-            if status == .listening || isHearingStatus { status = .idle }
+            if status == .listening || status == .transcribing || isHearingStatus { status = .idle }
         } else {
             bumpVoiceEpoch()
             Task { [weak self] in
@@ -525,31 +513,36 @@ final class SkydiveController: ObservableObject {
     }
 
     private func handleVoiceSegment(_ wav: Data, speechID: Int, speechStart: Date, speechEnd: Date) {
-        guard !isBusy, !isSpeakingOutput else { return }
+        guard voice.isRunning, !isBusy, !isSpeakingOutput, speechStart >= voiceEpochValidFrom else { return }
         status = .transcribing
         let epoch = voiceEpoch
+        let run = generation
         Task { [weak self] in
             guard let self else { return }
+            let result: Result<String, Error>
             do {
-                let text = try await self.client.transcribe(wavData: wav)
-                guard epoch == self.voiceEpoch, self.voice.isRunning else {
-                    self.logger.log("voice_transcript_dropped", ["reason": "stale_epoch", "source": "segment"])
-                    if !self.voice.isRunning, self.status == .transcribing { self.status = .idle }
-                    return
-                }
-                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmed.isEmpty else {
-                    self.status = self.voice.isRunning ? .listening : .idle
-                    return
-                }
-                if !self.handleVoiceTranscript(trimmed, source: "segment", claimKey: "vad:\(speechID)", speechStart: speechStart), !self.isBusy {
-                    self.status = self.voice.isRunning ? .listening : .idle
-                }
+                result = .success(try await self.client.transcribe(wavData: wav))
             } catch {
-                if self.voice.isRunning { self.status = .listening }
+                result = .failure(error)
+            }
+            // A typed task can start AND finish before transcription returns.
+            // Check its generation as well as the microphone session.
+            guard epoch == self.voiceEpoch, run == self.generation, self.voice.isRunning,
+                  !self.isBusy, !self.isSpeakingOutput else {
+                self.logger.log("voice_transcript_dropped", ["reason": "superseded", "source": "segment"])
+                return
+            }
+            switch result {
+            case .success(let text):
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty, self.handleVoiceTranscript(trimmed, source: "segment", claimKey: "vad:\(speechID)", speechStart: speechStart) {
+                    return
+                }
+            case .failure(let error):
                 self.permissionWarning = "Transcription failed: \(error.localizedDescription)"
                 self.logger.log("voice_error", ["message": error.localizedDescription])
             }
+            if self.status == .transcribing { self.status = .listening }
         }
     }
 
@@ -570,7 +563,7 @@ final class SkydiveController: ObservableObject {
             if context.count > 6 { context.removeFirst(context.count - 6) }
             sessionLabel = String(instruction.prefix(34))
         }
-        status = (result.stopped || result.stepLimitReached) ? .stopped : .finished
+        status = result.completed ? .finished : .stopped
         logger.log("assistant_text", [
             "text": finalText,
             "requests": result.requests,
@@ -584,11 +577,11 @@ final class SkydiveController: ObservableObject {
         onBusyChanged?(false)
         onTaskFinished?(result, nil)
 
-        if !result.stopped, config.speakResponses, voice.isRunning, !finalText.isEmpty {
+        if result.completed, config.speakResponses, voice.isRunning, !finalText.isEmpty {
             startSpeaking(finalText)
         } else {
             setVoicePaused(false)
-            if voice.isRunning && !result.stopped && !result.stepLimitReached {
+            if voice.isRunning && result.completed {
                 status = .listening
             }
         }

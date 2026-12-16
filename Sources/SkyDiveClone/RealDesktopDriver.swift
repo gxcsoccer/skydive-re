@@ -68,7 +68,7 @@ final class RealDesktopDriver: DesktopDriver {
             multiFrames = []
         }
         var frame: CapturedFrame
-        if multiFrames.count > 1, let composite = Self.makeComposite(frames: multiFrames, activeDisplayID: activeDisplayID, lastMouseDisplayID: &lastMouseDisplayID) {
+        if multiFrames.count > 1, let composite = Self.makeComposite(frames: multiFrames, activeDisplayID: activeDisplayID, lastMouseDisplayID: &lastMouseDisplayID, quality: jpegQuality) {
             if !multiDisplayNoticeSent {
                 multiDisplayNoticeSent = true
                 onMultiDisplayActivated?()
@@ -91,7 +91,8 @@ final class RealDesktopDriver: DesktopDriver {
         }
         if let overlay {
             debugLog("driver.captureFrame updating overlay mapping")
-            await MainActor.run { overlay.updateMapping(mapping) }
+            let displayID = frame.displayID
+            await MainActor.run { overlay.updateMapping(mapping, displayID: displayID) }
             debugLog("driver.captureFrame overlay mapping updated")
         }
         let index = frameLock.withLock { () -> Int in
@@ -110,7 +111,7 @@ final class RealDesktopDriver: DesktopDriver {
         mapping: CoordinateMapping,
         token: CancellationToken,
         trace: @escaping (String) -> Void
-    ) async throws -> Int {
+    ) async throws -> BatchResult {
         var effectiveActions = actions
         var effectiveMapping = mapping
         var pendingPeek: CGDirectDisplayID?
@@ -152,7 +153,7 @@ final class RealDesktopDriver: DesktopDriver {
             activeDisplayID = pendingPeek
             trace("peek: switching large view to display \(pendingPeek)")
         }
-        return executed
+        return BatchResult(executed: executed, peeked: pendingPeek != nil && executed == finalActions.count)
     }
 
     /// Builds the composite screenshot: active display large, thumbnails of
@@ -160,15 +161,16 @@ final class RealDesktopDriver: DesktopDriver {
     /// the native red thumbnail outline).
     /// Convenience builder without mouse tracking: the requested display
     /// is always the large one. Used by tests and one-shot composites.
-    static func makeComposite(frames: [CapturedFrame], activeDisplayID requestedActive: CGDirectDisplayID?) -> CapturedFrame? {
+    static func makeComposite(frames: [CapturedFrame], activeDisplayID requestedActive: CGDirectDisplayID?, quality: Double = 0.72) -> CapturedFrame? {
         var tracker: CGDirectDisplayID?
-        return makeComposite(frames: frames, activeDisplayID: requestedActive, lastMouseDisplayID: &tracker, followsMouse: false)
+        return makeComposite(frames: frames, activeDisplayID: requestedActive, lastMouseDisplayID: &tracker, quality: quality, followsMouse: false)
     }
 
     static func makeComposite(
         frames: [CapturedFrame],
         activeDisplayID requestedActive: CGDirectDisplayID?,
         lastMouseDisplayID: inout CGDirectDisplayID?,
+        quality: Double,
         followsMouse: Bool = true
     ) -> CapturedFrame? {
         guard frames.count > 1 else { return frames.first }
@@ -229,7 +231,7 @@ final class RealDesktopDriver: DesktopDriver {
             }
         }
         guard let compositeImage = context.makeImage(),
-              let jpeg = ScreenCaptureService.jpegData(from: compositeImage, quality: 0.72) else { return nil }
+              let jpeg = ScreenCaptureService.jpegData(from: compositeImage, quality: quality) else { return nil }
         let layout = CompositeDisplayLayout(
             compositeWidth: width,
             compositeHeight: totalHeight,

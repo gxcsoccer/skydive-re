@@ -27,7 +27,7 @@ final class MockDesktopDriver: DesktopDriver {
         mapping: CoordinateMapping,
         token: CancellationToken,
         trace: @escaping (String) -> Void
-    ) async throws -> Int {
+    ) async throws -> BatchResult {
         for action in actions {
             trace(ActionExecutor.summarize(action))
             executedActions.append(action)
@@ -41,7 +41,7 @@ final class MockDesktopDriver: DesktopDriver {
                 }
             }
         }
-        return actions.count
+        return BatchResult(executed: actions.count)
     }
 
     func openApp(name: String) async -> (ok: Bool, message: String) {
