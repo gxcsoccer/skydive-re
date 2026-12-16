@@ -331,9 +331,13 @@ final class ScreenCaptureService: NSObject, SCStreamDelegate {
         config.scalesToFit = true
 
         let output = CaptureStreamOutput()
-        output.onImage = { [weak self] image in
-            guard let self else { return }
+        output.onImage = { [weak self, weak output] image in
+            guard let self, let output else { return }
             self.streamLock.withLock {
+                // A retired stream's in-flight callback must not overwrite
+                // the new stream's frames after a restart (e.g. display
+                // switch): only the current output may publish.
+                guard self.streamOutput === output else { return }
                 self.latestStreamImage = image
                 self.latestStreamImageAt = Date()
                 self.streamFramesReceived += 1

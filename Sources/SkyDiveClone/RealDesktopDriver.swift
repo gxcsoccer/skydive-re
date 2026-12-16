@@ -110,7 +110,7 @@ final class RealDesktopDriver: DesktopDriver {
         mapping: CoordinateMapping,
         token: CancellationToken,
         trace: @escaping (String) -> Void
-    ) async throws {
+    ) async throws -> Int {
         var effectiveActions = actions
         var effectiveMapping = mapping
         if let layout = lastLayout {
@@ -128,7 +128,7 @@ final class RealDesktopDriver: DesktopDriver {
                     displayFrame: info.displayFrame
                 )
             }
-            if effectiveActions.isEmpty { return }
+            if effectiveActions.isEmpty { return 0 }
         }
         let executor = self.executor
         let speed = self.speed
@@ -151,6 +151,7 @@ final class RealDesktopDriver: DesktopDriver {
                 }
             }
         }
+        return finalActions.count
     }
 
     /// Builds the composite screenshot: active display large, thumbnails of
@@ -327,15 +328,16 @@ final class RealDesktopDriver: DesktopDriver {
                 }
                 // A drag that cannot be fully verified must not execute at
                 // all: passing it through raw would let composite
-                // coordinates reach the real desktop.
+                // coordinates reach the real desktop. The rest of the batch
+                // was planned on top of this drag, so it is discarded too.
                 if malformed || points.isEmpty {
-                    continue
+                    return (output, nil)
                 }
                 switch layout.hitTest(x: CGFloat(points[0].x), y: CGFloat(points[0].y)) {
                 case .thumbnail(let index):
                     return (output, layout.displays.indices.contains(index) ? layout.displays[index].displayID : nil)
                 case .outside:
-                    continue
+                    return (output, nil)
                 case .active:
                     // Every point must stay inside the large view; a path
                     // crossing the thumbnail strip would otherwise run
@@ -355,6 +357,10 @@ final class RealDesktopDriver: DesktopDriver {
                         var copy = action
                         copy["path"] = translatedPath
                         output.append(copy)
+                    } else {
+                        // The path leaves the large view midway; the rest
+                        // of the batch builds on it, so it stops here.
+                        return (output, nil)
                     }
                 }
             } else if let x = number(action["x"]), let y = number(action["y"]) {
@@ -367,7 +373,7 @@ final class RealDesktopDriver: DesktopDriver {
                     copy["y"] = Double(point.y)
                     output.append(copy)
                 case .outside:
-                    continue
+                    return (output, nil)
                 }
             } else {
                 output.append(action)

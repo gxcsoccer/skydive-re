@@ -3,12 +3,15 @@ import CoreGraphics
 
 protocol DesktopDriver {
     func captureFrame() async throws -> CapturedFrame
+    /// Executes a batch; returns how many actions actually ran (a display
+    /// switch or a safety drop can cut a batch short).
+    @discardableResult
     func executeActions(
         _ actions: [[String: Any]],
         mapping: CoordinateMapping,
         token: CancellationToken,
         trace: @escaping (String) -> Void
-    ) async throws
+    ) async throws -> Int
     func applyOverlay(commands: [String]) async -> (applied: Int, errors: [String])
     func openApp(name: String) async -> (ok: Bool, message: String)
 }
@@ -67,6 +70,13 @@ final class AgentRunner {
         /// them (post-open re-plan); history pruning must not later
         /// summarize these as "executed".
         var deferredCallIDs = Set<String>()
+        /// Calls whose batch was cut short (display switch, safety drop):
+        /// history must not summarize these as fully executed either.
+        var partiallyExecutedCallIDs = Set<String>()
+        /// When the latest open_app invocation began; post-open frames are
+        /// judged against this, so a fast-opening app is not mistaken for
+        /// a stale screenshot.
+        var lastOpenInvokedAt: Date?
         var totalInput = 0
         var totalOutput = 0
         var finalText = ""
@@ -125,7 +135,7 @@ final class AgentRunner {
             callbacks.onStatus(.thinking)
             debugLog("runner: request \(requestCount) -> responses")
             let response = try await client.responses(
-                input: Self.wireInput(history, deferredCallIDs: deferredCallIDs),
+                input: Self.wireInput(history, deferredCallIDs: deferredCallIDs, partiallyExecutedCallIDs: partiallyExecutedCallIDs),
                 instructions: AgentTools.instructions,
                 tools: AgentTools.tools
             )
@@ -215,10 +225,14 @@ final class AgentRunner {
                     }
                     callbacks.onStatus(.acting(summary))
                     let mapping = (lastFrame ?? frame).mapping
-                    try await driver.executeActions(actions, mapping: mapping, token: token) { line in
+                    let executedCount = try await driver.executeActions(actions, mapping: mapping, token: token) { line in
                         callbacks.onAction(line)
                     }
-                    actionCount += actions.count
+                    if executedCount < actions.count {
+                        partiallyExecutedCallIDs.insert(callID)
+                        callbacks.onAction("note: only \(executedCount) of \(actions.count) actions ran (display switch or safety drop); the rest were discarded")
+                    }
+                    actionCount += executedCount
                     if token.isCancelled { return finish("", stopped: true) }
 
                     // Brief settle only: ScreenCaptureKit enumeration already
@@ -254,6 +268,7 @@ final class AgentRunner {
                         let parsed = (try? JSONSerialization.jsonObject(with: Data(argumentsString.utf8))) as? [String: Any]
                         let appName = (parsed?["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                         callbacks.onStatus(.acting("Opening \(appName)…"))
+                        lastOpenInvokedAt = Date()
                         let result = await driver.openApp(name: appName)
                         outputString = compactJSONString(["ok": result.ok, "message": result.message])
                         callbacks.onAction("open_app: \(appName) -> \(result.message)")
@@ -298,7 +313,7 @@ final class AgentRunner {
                         // capture that *succeeds* with a cached pre-open
                         // image is as dangerous as a failed one, because
                         // the next clicks would land on the opened app.
-                        let openedAt = Date()
+                        let openedAt = lastOpenInvokedAt ?? Date()
                         var fresh: CapturedFrame?
                         for attempt in 0..<3 {
                             if let candidate = try? await driver.captureFrame(),
@@ -359,7 +374,7 @@ final class AgentRunner {
     /// `computer_call_output` pairs are collapsed into a one-line text summary
     /// of the actions that were executed. (Replacing a screenshot with a
     /// placeholder string is rejected by the API — the pair must go together.)
-    static func wireInput(_ history: [[String: Any]], keepScreenshots: Int = 2, deferredCallIDs: Set<String> = []) -> [[String: Any]] {
+    static func wireInput(_ history: [[String: Any]], keepScreenshots: Int = 2, deferredCallIDs: Set<String> = [], partiallyExecutedCallIDs: Set<String> = []) -> [[String: Any]] {
         func isImageBearing(_ item: [String: Any]) -> Bool {
             if item["type"] as? String == "computer_call_output" { return true }
             if let content = item["content"] as? [[String: Any]] {
@@ -410,9 +425,14 @@ final class AgentRunner {
             guard dropped.contains(index) else { result.append(item); continue }
             if item["type"] as? String == "computer_call_output" {
                 let callID = item["call_id"] as? String ?? ""
-                let text = deferredCallIDs.contains(callID)
-                    ? "[That step was NOT executed: the screen changed first, so it was skipped and re-planned from a fresh screenshot. Its screenshot is omitted; a newer screenshot follows.]"
-                    : "[Earlier step executed: \(summaries[callID] ?? "screenshot"). Its screenshot is omitted; a newer screenshot follows.]"
+                let text: String
+                if deferredCallIDs.contains(callID) {
+                    text = "[That step was NOT executed: the screen changed first, so it was skipped and re-planned from a fresh screenshot. Its screenshot is omitted; a newer screenshot follows.]"
+                } else if partiallyExecutedCallIDs.contains(callID) {
+                    text = "[Earlier step PARTIALLY executed: \(summaries[callID] ?? "actions"). The batch was cut short (display switch or safety drop) and the remaining actions were discarded. Its screenshot is omitted; a newer screenshot follows.]"
+                } else {
+                    text = "[Earlier step executed: \(summaries[callID] ?? "screenshot"). Its screenshot is omitted; a newer screenshot follows.]"
+                }
                 result.append([
                     "role": "user",
                     "content": [[

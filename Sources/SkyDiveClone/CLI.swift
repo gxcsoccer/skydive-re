@@ -496,15 +496,33 @@ enum CLI {
         try check(deferredTexts.contains { $0.contains("NOT executed") }, "deferred call prunes to NOT executed summary")
         try check(!deferredTexts.contains { $0.contains("Earlier step executed: click") && $0.contains("1") }, "deferred call is never summarized as executed")
 
-        // Voice double-delivery (segment + realtime): the speech interval
-        // is the identity, so differently-worded transcripts of the same
-        // speech still submit only once, while a spoken repeat passes.
-        var deduper = UtteranceArbiter()
+        // Voice double-delivery (segment + realtime): both pipelines claim
+        // the VAD-assigned speechID, so the same speech submits only once
+        // whatever either transcript says; a spoken repeat is a new ID.
+        var ledger = SpeechClaimLedger()
         let t0 = Date()
-        try check(deduper.claim(start: t0, end: t0.addingTimeInterval(1.2), now: t0.addingTimeInterval(1.5)), "arbiter accepts first delivery of an utterance")
-        try check(!deduper.claim(start: t0.addingTimeInterval(0.1), end: t0.addingTimeInterval(1.1), now: t0.addingTimeInterval(3)), "arbiter drops the other pipeline's delivery of the same speech")
-        try check(deduper.claim(start: t0.addingTimeInterval(2.0), end: t0.addingTimeInterval(2.8), now: t0.addingTimeInterval(3.5)), "arbiter accepts a deliberate repeat (new speech, no overlap)")
-        try check(deduper.claim(start: t0.addingTimeInterval(10), end: t0.addingTimeInterval(11), now: t0.addingTimeInterval(12)), "arbiter accepts speech long after the first utterance")
+        try check(ledger.claim("vad:7", now: t0), "claim ledger accepts first delivery of an utterance")
+        try check(!ledger.claim("vad:7", now: t0.addingTimeInterval(2)), "claim ledger drops the other pipeline's delivery of the same speech")
+        try check(ledger.claim("vad:8", now: t0.addingTimeInterval(3)), "claim ledger accepts the next utterance (a deliberate repeat)")
+        try check(ledger.claim("vad:7", now: t0.addingTimeInterval(120)), "claim ledger forgets old claims")
+
+        // A safety-dropped action ends the batch: later actions were
+        // planned assuming it happened.
+        let batchAfterDrop: [[String: Any]] = [
+            ["type": "click", "x": 100, "y": 100],
+            ["type": "drag", "path": [["x": 100, "y": 100], ["x": 100, "y": 1000]]],
+            ["type": "type", "text": "should never be typed"]
+        ]
+        let truncated = RealDesktopDriver.translate(batchAfterDrop, layout: layout)
+        try check(truncated.actions.count == 1 && (truncated.actions.first?["type"] as? String) == "click", "batch stops at the first safety-dropped action")
+
+        // Partially executed batches prune to a PARTIALLY summary.
+        let partialWire = AgentRunner.wireInput(deferredHistory, partiallyExecutedCallIDs: ["c1"])
+        let partialTexts = partialWire.compactMap { item -> String? in
+            guard let content = item["content"] as? [[String: Any]] else { return nil }
+            return content.first?["text"] as? String
+        }
+        try check(partialTexts.contains { $0.contains("PARTIALLY executed") }, "partially executed call prunes to PARTIALLY summary")
 
         // A post-open screenshot only counts if it postdates the opening.
         let openTime = Date()
