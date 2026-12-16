@@ -131,9 +131,46 @@ final class VoiceInputService {
     private var sampleRate: Double = 48000
     private var hasTap = false
 
-    /// (wav, speechStart, speechEnd) — the speech interval is the
-    /// utterance's identity for cross-pipeline arbitration.
-    var onSegment: ((Data, Date, Date) -> Void)?
+    /// (wav, speechID, speechStart, speechEnd). The speechID is assigned
+    /// by this service's VAD — the one front-end both transcription
+    /// pipelines listen through — so it identifies the utterance on a
+    /// single (local) clock, whatever either transcription says.
+    var onSegment: ((Data, Int, Date, Date) -> Void)?
+
+    /// Finished VAD speech intervals, oldest first. The realtime pipeline
+    /// matches its items against these to claim the same speechID.
+    private let speechLogLock = NSLock()
+    private var finishedSpeech: [(id: Int, start: Date, end: Date)] = []
+    private var realtimeMatchedSpeechIDs = Set<Int>()
+    private var nextSpeechID = 0
+
+    /// Finds the VAD speech interval a realtime final belongs to: the
+    /// most recently ended, not-yet-matched interval that ended just
+    /// before the final arrived. Consumes the match.
+    func matchSpeechIntervalForRealtimeFinal(arrivingAt arrival: Date) -> Int? {
+        speechLogLock.withLock {
+            let candidate = finishedSpeech
+                .filter { $0.end <= arrival.addingTimeInterval(0.3)
+                    && arrival.timeIntervalSince($0.end) <= 10
+                    && !realtimeMatchedSpeechIDs.contains($0.id) }
+                .max { $0.end < $1.end }
+            if let candidate {
+                realtimeMatchedSpeechIDs.insert(candidate.id)
+            }
+            return candidate?.id
+        }
+    }
+
+    /// Discards any half-recorded utterance and forgets pre-reset speech,
+    /// so nothing recorded before a session reset can be delivered — or
+    /// matched — afterwards.
+    func resetSpeechState() {
+        processingQueue.async { self.detector?.reset() }
+        speechLogLock.withLock {
+            finishedSpeech.removeAll()
+            realtimeMatchedSpeechIDs.removeAll()
+        }
+    }
     /// A copy of each raw microphone buffer (for streaming consumers such as
     /// the Realtime transcription socket, which format-converts it). Fires on
     /// the tap thread; the copy stays valid after the callback returns.
@@ -160,8 +197,10 @@ final class VoiceInputService {
     /// transcriber is consuming `onRawBuffer` instead). Raw buffers keep flowing.
     func setSegmentsSuppressed(_ value: Bool) {
         processingQueue.async {
+            // The detector keeps running while suppressed: its speech
+            // intervals are the identity the realtime pipeline matches
+            // against. Only WAV emission is suppressed.
             self.segmentsSuppressed = value
-            if value { self.detector?.reset() }
         }
     }
 
@@ -268,7 +307,10 @@ final class VoiceInputService {
             }
             let now = ProcessInfo.processInfo.systemUptime
             let level = VoiceActivityDetector.rms(samples)
-            let wav = self.segmentsSuppressed ? nil : self.detector?.process(samples: samples, timestamp: now)
+            // Always feed the detector (even while segment emission is
+            // suppressed for the realtime pipeline): every finished
+            // interval is logged as an identified utterance.
+            let wav = self.detector?.process(samples: samples, timestamp: now)
             if let levelCallback = self.onLevel {
                 DispatchQueue.main.async { levelCallback(min(1, level * 12)) }
             }
@@ -279,7 +321,15 @@ final class VoiceInputService {
                 let deliveredAt = Date()
                 let speechEnd = interval.map { deliveredAt.addingTimeInterval(-(uptimeNow - $0.endedAt)) } ?? deliveredAt
                 let speechStart = interval.map { deliveredAt.addingTimeInterval(-(uptimeNow - $0.startedAt)) } ?? deliveredAt
-                DispatchQueue.main.async { self.onSegment?(wav, speechStart, speechEnd) }
+                let speechID = self.speechLogLock.withLock { () -> Int in
+                    self.nextSpeechID += 1
+                    self.finishedSpeech.append((id: self.nextSpeechID, start: speechStart, end: speechEnd))
+                    self.finishedSpeech.removeAll { deliveredAt.timeIntervalSince($0.end) > 60 }
+                    return self.nextSpeechID
+                }
+                if !self.segmentsSuppressed {
+                    DispatchQueue.main.async { self.onSegment?(wav, speechID, speechStart, speechEnd) }
+                }
             }
         }
     }

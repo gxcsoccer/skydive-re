@@ -3,30 +3,19 @@ import AppKit
 import Combine
 import CoreGraphics
 
-/// Decides whether an utterance may submit, based on *when the speech
-/// happened* — never on what the transcription says. One utterance can be
-/// delivered by both voice pipelines (the local VAD segment path stays
-/// live until the realtime socket is ready), and the two pipelines hear
-/// the same speech over nearly the same interval, whatever wording each
-/// transcription produces. Deliberately repeated commands are separate,
-/// non-overlapping speech, so they always pass.
-struct UtteranceArbiter {
-    private var submitted: [(start: Date, end: Date)] = []
+/// Records which utterances have already been submitted, by identity.
+/// Both transcription pipelines listen through the same local VAD, which
+/// numbers every utterance (speechID); a delivery — from either pipeline
+/// — claims that number, and the second delivery of the same speech is
+/// dropped whatever its transcript says. Deliberately repeated commands
+/// are new utterances with new numbers, so they always pass.
+struct SpeechClaimLedger {
+    private var claims: [String: Date] = [:]
 
-    /// Claims the speech interval for submission. Returns false when an
-    /// already-submitted utterance covers most of the shorter interval —
-    /// i.e. this delivery is the same speech heard by the other pipeline.
-    mutating func claim(start: Date, end: Date, now: Date = Date()) -> Bool {
-        submitted.removeAll { now.timeIntervalSince($0.end) > 30 }
-        let duration = end.timeIntervalSince(start)
-        for other in submitted {
-            let overlap = min(end, other.end).timeIntervalSince(max(start, other.start))
-            let shorter = min(duration, other.end.timeIntervalSince(other.start))
-            if shorter > 0.1, overlap > shorter * 0.5 {
-                return false
-            }
-        }
-        submitted.append((start: start, end: end))
+    mutating func claim(_ key: String, now: Date = Date()) -> Bool {
+        claims = claims.filter { now.timeIntervalSince($0.value) < 60 }
+        if claims[key] != nil { return false }
+        claims[key] = now
         return true
     }
 }
@@ -88,7 +77,7 @@ final class SkydiveController: ObservableObject {
     private var realtimeUtteranceEpochs: [String: Int] = [:]
     /// Wall time from which speech belongs to the current epoch.
     private var voiceEpochValidFrom = Date()
-    private var utteranceArbiter = UtteranceArbiter()
+    private var speechClaims = SpeechClaimLedger()
 
     private static let untrackedUtteranceKey = "__untracked__"
 
@@ -135,8 +124,8 @@ final class SkydiveController: ObservableObject {
     }
 
     private func setupCallbacks() {
-        voice.onSegment = { [weak self] wav, speechStart, speechEnd in
-            Task { @MainActor in self?.handleVoiceSegment(wav, speechStart: speechStart, speechEnd: speechEnd) }
+        voice.onSegment = { [weak self] wav, speechID, speechStart, speechEnd in
+            Task { @MainActor in self?.handleVoiceSegment(wav, speechID: speechID, speechStart: speechStart, speechEnd: speechEnd) }
         }
         voice.onRawBuffer = { [weak self] buffer in
             self?.realtimeVoice.sendBuffer(buffer)
@@ -184,7 +173,16 @@ final class SkydiveController: ObservableObject {
                     if self.isHearingStatus { self.status = self.voice.isRunning ? .listening : .idle }
                     return
                 }
-                if !self.handleVoiceTranscript(text, source: "realtime", speechStart: speechStart, speechEnd: speechEnd), self.isHearingStatus {
+                // Claim the utterance's identity: the VAD interval this
+                // item matches (same number the segment pipeline uses), or
+                // the item itself when no local interval matches.
+                let claimKey: String
+                if let speechID = self.voice.matchSpeechIntervalForRealtimeFinal(arrivingAt: Date()) {
+                    claimKey = "vad:\(speechID)"
+                } else {
+                    claimKey = "rt:\(key)"
+                }
+                if !self.handleVoiceTranscript(text, source: "realtime", claimKey: claimKey, speechStart: speechStart), self.isHearingStatus {
                     self.status = self.voice.isRunning ? .listening : .idle
                 }
             }
@@ -461,6 +459,16 @@ final class SkydiveController: ObservableObject {
 
     func resetSession() {
         bumpVoiceEpoch()
+        // Nothing heard before the reset may surface after it: discard a
+        // half-recorded local segment (it would otherwise glue pre- and
+        // post-reset speech into one utterance), and restart the realtime
+        // connection so an in-flight server item dies with its socket
+        // instead of completing into the new session.
+        voice.resetSpeechState()
+        if realtimeActive {
+            realtimeVoice.disconnect()
+            realtimeVoice.connect(config: config)
+        }
         if isBusy || activeToken != nil {
             stopTask()
         }
@@ -504,7 +512,7 @@ final class SkydiveController: ObservableObject {
 
     /// Returns true when the transcript turned into a task.
     @discardableResult
-    private func handleVoiceTranscript(_ text: String, source: String, speechStart: Date, speechEnd: Date) -> Bool {
+    private func handleVoiceTranscript(_ text: String, source: String, claimKey: String, speechStart: Date) -> Bool {
         // A result already queued when the user stopped the microphone (or
         // reset the session) must not turn into a task after the fact.
         guard voice.isRunning else {
@@ -517,10 +525,10 @@ final class SkydiveController: ObservableObject {
             logger.log("voice_transcript_dropped", ["reason": "stale_epoch", "source": source])
             return false
         }
-        // One utterance, one submission — decided by the speech interval,
-        // not the wording: the other pipeline's delivery of the same
-        // speech is dropped here, however it was transcribed.
-        guard utteranceArbiter.claim(start: speechStart, end: speechEnd) else {
+        // One utterance, one submission — decided by identity, not by
+        // wording or clocks: whichever pipeline delivers the utterance
+        // first claims it; the other pipeline's copy is dropped.
+        guard speechClaims.claim(claimKey) else {
             logger.log("voice_transcript_dropped", ["reason": "same_utterance_other_pipeline", "source": source])
             return false
         }
@@ -530,7 +538,7 @@ final class SkydiveController: ObservableObject {
         return true
     }
 
-    private func handleVoiceSegment(_ wav: Data, speechStart: Date, speechEnd: Date) {
+    private func handleVoiceSegment(_ wav: Data, speechID: Int, speechStart: Date, speechEnd: Date) {
         guard !isBusy, !isSpeakingOutput else { return }
         status = .transcribing
         let epoch = voiceEpoch
@@ -548,7 +556,7 @@ final class SkydiveController: ObservableObject {
                     self.status = self.voice.isRunning ? .listening : .idle
                     return
                 }
-                if !self.handleVoiceTranscript(trimmed, source: "segment", speechStart: speechStart, speechEnd: speechEnd), !self.isBusy {
+                if !self.handleVoiceTranscript(trimmed, source: "segment", claimKey: "vad:\(speechID)", speechStart: speechStart), !self.isBusy {
                     self.status = self.voice.isRunning ? .listening : .idle
                 }
             } catch {

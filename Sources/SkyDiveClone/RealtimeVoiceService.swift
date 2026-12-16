@@ -196,6 +196,7 @@ struct PCMFrameBatcher {
 /// utterance is delivered once. Any failure is reported via `onFailure` so the
 /// caller can fall back to segment transcription.
 final class RealtimeVoiceService {
+    private static let untrackedItemKey = "__untracked__"
     var onReady: (() -> Void)?
     var onSpeechStarted: ((String?) -> Void)?
     var onPartial: ((String, String?) -> Void)?
@@ -209,7 +210,10 @@ final class RealtimeVoiceService {
     private var task: URLSessionWebSocketTask?
     private var session: URLSession?
     private let queue = DispatchQueue(label: "com.skydiveclone.realtime-voice")
-    private var partialText = ""
+    /// Live transcription text per conversation item. Kept per item so a
+    /// previous utterance's late deltas can never bleed into the next
+    /// utterance's subtitles.
+    private var partialByItem: [String: String] = [:]
     /// Speech interval per conversation item, keyed by item_id.
     private var utteranceIntervals: [String: (startedAt: Date, endedAt: Date)] = [:]
     private var ready = false
@@ -240,7 +244,7 @@ final class RealtimeVoiceService {
             self.failed = false
             self.closingIntentionally = false
             self.ready = false
-            self.partialText = ""
+            self.partialByItem.removeAll()
             self.resetAudioPipeLocked()
             self.connectionGeneration += 1
             let generation = self.connectionGeneration
@@ -281,7 +285,7 @@ final class RealtimeVoiceService {
             self.task = nil
             self.session?.invalidateAndCancel()
             self.session = nil
-            self.partialText = ""
+            self.partialByItem.removeAll()
             self.resetAudioPipeLocked()
         }
     }
@@ -292,7 +296,7 @@ final class RealtimeVoiceService {
     /// onto the next utterance when listening resumes.
     func clearInputBuffer() {
         queue.async {
-            self.partialText = ""
+            self.partialByItem.removeAll()
             self.batcher.reset()
             self.queuedFrames.removeAll()
             // Flush converter/resampler filter tails too, or the tail of the
@@ -466,13 +470,13 @@ final class RealtimeVoiceService {
         case .transcriptionFailed(let message, let itemID):
             // One bad utterance must not kill the stream (that is what
             // onFailure is for), but the dangling partial has to go.
-            partialText = ""
+            partialByItem[itemID ?? Self.untrackedItemKey] = ""
             if let itemID { utteranceIntervals[itemID] = nil }
             notify { self.onTranscriptionFailed?(message, itemID) }
         case .speechStarted(let itemID):
             // A new utterance begins: never let a previous, never-completed
             // partial bleed into this one's live text.
-            partialText = ""
+            partialByItem[itemID ?? Self.untrackedItemKey] = ""
             if let itemID {
                 utteranceIntervals[itemID] = (startedAt: Date(), endedAt: Date())
                 if utteranceIntervals.count > 32 {
@@ -489,11 +493,12 @@ final class RealtimeVoiceService {
                 utteranceIntervals[itemID] = interval
             }
         case .transcriptionDelta(let delta, let itemID):
-            partialText += delta
-            let snapshot = partialText
+            let key = itemID ?? Self.untrackedItemKey
+            partialByItem[key, default: ""] += delta
+            let snapshot = partialByItem[key] ?? ""
             notify { self.onPartial?(snapshot, itemID) }
         case .transcriptionCompleted(let transcript, let itemID):
-            partialText = ""
+            partialByItem[itemID ?? Self.untrackedItemKey] = nil
             let trimmed = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {
                 let interval = itemID.flatMap { utteranceIntervals.removeValue(forKey: $0) }
@@ -518,7 +523,7 @@ final class RealtimeVoiceService {
         task = nil
         session?.invalidateAndCancel()
         session = nil
-        partialText = ""
+        partialByItem.removeAll()
         resetAudioPipeLocked()
         notify { self.onFailure?(message) }
     }
